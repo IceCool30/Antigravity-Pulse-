@@ -25,9 +25,6 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Co
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.Timestamp
-import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
-import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -46,6 +43,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -60,57 +60,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private const val APP_CHECK_TAG = "AppCheckInit"
-private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
-private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
-private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
-private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 /**
  * Mandatory App Check helper called in MainActivity.onCreate() before setContent or ViewModels.
+ * Delegates to build-variant-specific [AppCheckInstaller] (debug vs release source sets) so
+ * release builds never include DebugAppCheckProviderFactory or reflection lookups.
  */
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        val appContext = context.applicationContext ?: context
+        if (FirebaseApp.getApps(appContext).isEmpty()) {
+            FirebaseApp.initializeApp(appContext)
         }
-
-        if (BuildConfig.DEBUG) {
-            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
-            if (!debugToken.isNullOrEmpty()) {
-                val persistenceKey = FirebaseApp.getInstance().persistenceKey
-                val prefs = context.getSharedPreferences(
-                    "$DEBUG_STORE_PREFIX$persistenceKey",
-                    Context.MODE_PRIVATE
-                )
-                // Synchronous commit() is required before DebugAppCheckProviderFactory initializes
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
-                Log.d(APP_CHECK_TAG, "App Check debug secret configured successfully.")
-            } else {
-                Log.w(APP_CHECK_TAG, "No debug token found in Intent extra.")
-            }
-
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                DebugAppCheckProviderFactory.getInstance()
-            )
-            Log.d(APP_CHECK_TAG, "DebugAppCheckProviderFactory installed.")
-        } else {
-            val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
-            if (resId != 0) {
-                val siteKey = context.getString(resId)
-                if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                        RecaptchaAppCheckProviderFactory.getInstance(siteKey)
-                    )
-                    Log.d(APP_CHECK_TAG, "RecaptchaAppCheckProviderFactory installed.")
-                } else {
-                    Log.e(APP_CHECK_TAG, "recaptcha_site_key resource string is blank.")
-                }
-            } else {
-                Log.e(APP_CHECK_TAG, "recaptcha_site_key string resource not found in package.")
-            }
-        }
+        AppCheckInstaller.install(appContext, intent)
     } catch (e: Exception) {
         Log.e(APP_CHECK_TAG, "Failed to initialize Firebase App Check", e)
     }
@@ -131,8 +93,11 @@ fun handleFirestoreError(exception: Throwable, operationType: OperationType, pat
         ?: causes.firstOrNull { it !is CancellationException }
         ?: exception
 
-    val auth = FirebaseAuth.getInstance()
-    val currentUser = auth.currentUser
+    val currentUser = try {
+        Firebase.auth.currentUser
+    } catch (_: Exception) {
+        null
+    }
 
     val providerIds = currentUser?.providerData?.map { it.providerId } ?: emptyList()
 
@@ -191,6 +156,13 @@ data class CloudCopilotPrompt(
 // --- Reactive FirebaseAuth Flow & Credential Manager Sign-In ---
 
 private val firestoreCacheClearMutex = Mutex()
+private val _firestoreSessionEpoch = MutableStateFlow(0)
+
+/**
+ * Monotonically increments whenever [clearFirestoreLocalCache] terminates & wipes the local
+ * Firestore client, signalling active snapshot flows to re-acquire a fresh Firestore instance.
+ */
+val firestoreSessionEpoch: StateFlow<Int> = _firestoreSessionEpoch.asStateFlow()
 
 internal data class GoogleCredentialFailureDecision(
     val shouldFallbackToWebOAuth: Boolean,
@@ -508,13 +480,17 @@ fun onGoogleSignInClicked(
 /**
  * Terminates the active Firestore client and wipes its on-disk offline cache so previously
  * signed-in user documents cannot linger on shared devices after sign-out or account switch.
+ *
+ * Owned exclusively by MainActivity's auth isolation observer to prevent duplicate/racy
+ * terminate() calls during sign-out or rapid re-sign-in.
  */
 suspend fun clearFirestoreLocalCache(context: Context) {
     withContext(NonCancellable) {
         firestoreCacheClearMutex.withLock {
             try {
-                if (FirebaseApp.getApps(context.applicationContext ?: context).isEmpty()) return@withLock
-                val databaseId = context.applicationContext.getString(R.string.firestore_database_id)
+                val appContext = context.applicationContext ?: context
+                if (FirebaseApp.getApps(appContext).isEmpty()) return@withLock
+                val databaseId = appContext.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(databaseId)
                 db.terminate().await()
                 db.clearPersistence().await()
@@ -522,6 +498,8 @@ suspend fun clearFirestoreLocalCache(context: Context) {
                 if (BuildConfig.DEBUG) {
                     Log.w("Auth", "Firestore offline cache cleanup skipped: ${e.message}")
                 }
+            } finally {
+                _firestoreSessionEpoch.value = _firestoreSessionEpoch.value + 1
             }
         }
     }
@@ -547,27 +525,41 @@ fun signOutFromGoogle(
                     Log.w("Auth", "Failed to clear credential state: ${e.message}")
                 }
             } finally {
+                // MainActivity's global auth isolation observer owns clearFirestoreLocalCache(context)
                 safeFirebaseAuthOrNull(context)?.signOut()
-                clearFirestoreLocalCache(context)
                 onSignOutComplete()
             }
         }
     }
 }
 
-// --- Firestore Cloud Sync Repository (Always uses R.string.firestore_database_id) ---
+// --- Firestore Cloud Sync Repository (Always resolves live FirebaseFirestore dynamically) ---
 
-class CloudSyncRepository(private val db: FirebaseFirestore) {
+class CloudSyncRepository(private val databaseId: String) {
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        context.applicationContext.getString(R.string.firestore_database_id)
     )
 
-    private val auth: FirebaseAuth = Firebase.auth
+    /**
+     * Backwards-compatible constructor that extracts only the database ID rather than retaining
+     * a potentially terminated [FirebaseFirestore] reference across sign-out / re-sign-in cycles.
+     */
+    constructor(db: FirebaseFirestore) : this(
+        db.app.applicationContext.getString(R.string.firestore_database_id)
+    )
+
+    private fun db(): FirebaseFirestore = FirebaseFirestore.getInstance(databaseId)
+
+    private fun currentAuth(): FirebaseAuth? {
+        return try {
+            Firebase.auth
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     private fun requireUserId(): String {
-        return auth.currentUser?.uid
+        return currentAuth()?.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in with Google before using Cloud Sync.")
     }
 
@@ -576,13 +568,20 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
         return cleaned.ifBlank { "doc_${System.currentTimeMillis()}" }
     }
 
+    private suspend fun getFreshFirestore(): FirebaseFirestore {
+        // Ensure any in-flight terminate()+clearPersistence() finishes before acquiring a client
+        firestoreCacheClearMutex.withLock {}
+        return db()
+    }
+
     fun observeCloudServerProfiles(userId: String): Flow<List<CloudServerProfile>> = flow {
-        require(userId.isNotBlank() && auth.currentUser?.uid == userId) {
+        require(userId.isNotBlank() && currentAuth()?.currentUser?.uid == userId) {
             "Authenticated owner userId required"
         }
         val path = "users/$userId/serverProfiles"
+        val firestore = getFreshFirestore()
         emitAll(
-            db.collection("users").document(userId).collection("serverProfiles")
+            firestore.collection("users").document(userId).collection("serverProfiles")
                 .limit(100)
                 .snapshots()
                 .map { snapshot ->
@@ -596,8 +595,12 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
+                    if (error is IllegalStateException && currentAuth()?.currentUser?.uid != userId) {
+                        // Client was terminated as part of sign-out; end stream cleanly
+                        return@catch
+                    }
                     val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                    if (exceptionToLog != null && currentAuth()?.currentUser?.uid == userId) {
                         handleFirestoreError(exceptionToLog, OperationType.LIST, path)
                     }
                     throw error
@@ -606,12 +609,13 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
     }
 
     fun observeCloudCopilotPrompts(userId: String): Flow<List<CloudCopilotPrompt>> = flow {
-        require(userId.isNotBlank() && auth.currentUser?.uid == userId) {
+        require(userId.isNotBlank() && currentAuth()?.currentUser?.uid == userId) {
             "Authenticated owner userId required"
         }
         val path = "users/$userId/copilotPrompts"
+        val firestore = getFreshFirestore()
         emitAll(
-            db.collection("users").document(userId).collection("copilotPrompts")
+            firestore.collection("users").document(userId).collection("copilotPrompts")
                 .limit(100)
                 .snapshots()
                 .map { snapshot ->
@@ -625,8 +629,11 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
+                    if (error is IllegalStateException && currentAuth()?.currentUser?.uid != userId) {
+                        return@catch
+                    }
                     val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                    if (exceptionToLog != null && currentAuth()?.currentUser?.uid == userId) {
                         handleFirestoreError(exceptionToLog, OperationType.LIST, path)
                     }
                     throw error
@@ -642,7 +649,7 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
         keepAlivePinned: Boolean,
         lastLatencyMs: Int
     ): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/serverProfiles"
+        var docPath = "users/${currentAuth()?.currentUser?.uid ?: "unauthenticated"}/serverProfiles"
         return try {
             val uid = requireUserId()
             val safeId = sanitizeDocId(profileId)
@@ -651,7 +658,7 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
                 .take(300)
             require(
                 com.example.data.remote.RetainedWebViewManager.isSafeHttpUrl(cleanUrl) &&
-                    Regex("^https?://[a-zA-Z0-9._:\\[\\]-]+(:[0-9]{1,5})?(/[a-zA-Z0-9._~/%+-]*)?$").matches(cleanUrl)
+                    SAFE_CLOUD_ENDPOINT_REGEX.matches(cleanUrl)
             ) { "Only safe http:// or https:// host URLs can be backed up to Cloud Sync." }
 
             val validMode = if (connectionMode in listOf("HYBRID_BRIDGE", "DIRECT_TUNNEL", "PAIRING_TOKEN")) {
@@ -659,43 +666,66 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
             } else {
                 "HYBRID_BRIDGE"
             }
-            val docRef = db.collection("users").document(uid).collection("serverProfiles").document(safeId)
+            val safeName = name.trim().take(80).ifEmpty { "Antigravity Host" }
+            val safeLatency = lastLatencyMs.coerceIn(0, 60000).toLong()
+
+            val firestore = getFreshFirestore()
+            val docRef = firestore.collection("users").document(uid).collection("serverProfiles").document(safeId)
             docPath = docRef.path
-            val existingSnap = docRef.get().await()
-            if (existingSnap.exists()) {
-                docRef.update(
-                    mapOf(
-                        "name" to name.trim().take(80).ifEmpty { "Antigravity Host" },
-                        "endpointUrl" to cleanUrl,
-                        "connectionMode" to validMode,
-                        // Zero-trust: never store plaintext workstation auth tokens in cloud backups
-                        "authToken" to "",
-                        "keepAlivePinned" to keepAlivePinned,
-                        "lastLatencyMs" to lastLatencyMs.coerceIn(0, 60000).toLong(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else {
-                docRef.set(
-                    mapOf(
+
+            val updateMap = mapOf(
+                "name" to safeName,
+                "endpointUrl" to cleanUrl,
+                "connectionMode" to validMode,
+                // Zero-trust: never store plaintext workstation auth tokens in cloud backups
+                "authToken" to "",
+                "keepAlivePinned" to keepAlivePinned,
+                "lastLatencyMs" to safeLatency,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            try {
+                docRef.update(updateMap).await()
+            } catch (notFoundCheck: FirebaseFirestoreException) {
+                if (notFoundCheck.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                    val createMap = mapOf(
                         "userId" to uid,
-                        "name" to name.trim().take(80).ifEmpty { "Antigravity Host" },
+                        "name" to safeName,
                         "endpointUrl" to cleanUrl,
                         "connectionMode" to validMode,
-                        // Zero-trust: never store plaintext workstation auth tokens in cloud backups
                         "authToken" to "",
                         "keepAlivePinned" to keepAlivePinned,
-                        "lastLatencyMs" to lastLatencyMs.coerceIn(0, 60000).toLong(),
+                        "lastLatencyMs" to safeLatency,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                    docRef.set(createMap).await()
+                } else {
+                    throw notFoundCheck
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteCloudServerProfile(profileId: String): Result<Unit> {
+        var docPath = "users/${currentAuth()?.currentUser?.uid ?: "unauthenticated"}/serverProfiles/$profileId"
+        return try {
+            val uid = requireUserId()
+            val safeId = sanitizeDocId(profileId)
+            val firestore = getFreshFirestore()
+            val docRef = firestore.collection("users").document(uid).collection("serverProfiles").document(safeId)
+            docPath = docRef.path
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
     }
@@ -707,35 +737,43 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
         rolePersona: String,
         preferredModel: String
     ): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/copilotPrompts"
+        var docPath = "users/${currentAuth()?.currentUser?.uid ?: "unauthenticated"}/copilotPrompts"
         return try {
             val uid = requireUserId()
             val safeId = sanitizeDocId(promptId)
-            val docRef = db.collection("users").document(uid).collection("copilotPrompts").document(safeId)
+            val safeTitle = title.trim().take(120).ifEmpty { "Saved Prompt" }
+            val safeBody = promptText.trim().take(5000).ifEmpty { "Prompt" }
+            val safeRole = rolePersona.trim().take(80).ifEmpty { "Antigravity Remote" }
+            val safeModel = preferredModel.trim().take(80).ifEmpty { "default" }
+
+            val firestore = getFreshFirestore()
+            val docRef = firestore.collection("users").document(uid).collection("copilotPrompts").document(safeId)
             docPath = docRef.path
-            val existingSnap = docRef.get().await()
-            if (existingSnap.exists()) {
-                docRef.update(
-                    mapOf(
-                        "title" to title.trim().take(120).ifEmpty { "Saved Prompt" },
-                        "promptText" to promptText.trim().take(5000).ifEmpty { "Prompt" },
-                        "rolePersona" to rolePersona.trim().take(80).ifEmpty { "Copilot" },
-                        "preferredModel" to preferredModel.trim().take(80).ifEmpty { "gemini-4-argon" },
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else {
-                docRef.set(
-                    mapOf(
+
+            val updateMap = mapOf(
+                "title" to safeTitle,
+                "promptText" to safeBody,
+                "rolePersona" to safeRole,
+                "preferredModel" to safeModel,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            try {
+                docRef.update(updateMap).await()
+            } catch (notFoundCheck: FirebaseFirestoreException) {
+                if (notFoundCheck.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                    val createMap = mapOf(
                         "userId" to uid,
-                        "title" to title.trim().take(120).ifEmpty { "Saved Prompt" },
-                        "promptText" to promptText.trim().take(5000).ifEmpty { "Prompt" },
-                        "rolePersona" to rolePersona.trim().take(80).ifEmpty { "Copilot" },
-                        "preferredModel" to preferredModel.trim().take(80).ifEmpty { "gemini-4-argon" },
+                        "title" to safeTitle,
+                        "promptText" to safeBody,
+                        "rolePersona" to safeRole,
+                        "preferredModel" to safeModel,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                    docRef.set(createMap).await()
+                } else {
+                    throw notFoundCheck
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -747,11 +785,12 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun deleteCloudCopilotPrompt(promptId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/copilotPrompts/$promptId"
+        var docPath = "users/${currentAuth()?.currentUser?.uid ?: "unauthenticated"}/copilotPrompts/$promptId"
         return try {
             val uid = requireUserId()
             val safeId = sanitizeDocId(promptId)
-            val docRef = db.collection("users").document(uid).collection("copilotPrompts").document(safeId)
+            val firestore = getFreshFirestore()
+            val docRef = firestore.collection("users").document(uid).collection("copilotPrompts").document(safeId)
             docPath = docRef.path
             docRef.delete().await()
             Result.success(Unit)
@@ -761,5 +800,10 @@ class CloudSyncRepository(private val db: FirebaseFirestore) {
             handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
+    }
+
+    companion object {
+        private val SAFE_CLOUD_ENDPOINT_REGEX =
+            Regex("^https?://(\\[[0-9a-fA-F:]+\\]|[a-zA-Z0-9.-]+)(:[0-9]{1,5})?(/[a-zA-Z0-9._~/%+-]*)?$")
     }
 }

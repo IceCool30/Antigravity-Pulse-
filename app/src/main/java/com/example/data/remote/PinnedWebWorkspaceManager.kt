@@ -28,6 +28,7 @@ import com.example.notifications.PulseNotificationManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 
 data class WorkspaceShortcut(
     val id: String,
@@ -107,6 +108,11 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
     private var savedStateBackup: WebViewStateBackup? = null
     private var pendingRestoreScroll: Pair<Int, Int>? = null
     private var pinnedSinceElapsedMs: Long = 0L
+    private var lastAccessedElapsedMs: Long = 0L
+    private var bridgeNonce: String = WebViewSecurityPolicy.createScopedBridgeNonce()
+
+    @Volatile
+    private var pageEventCallback: ((String) -> Unit)? = null
 
     private val _canGoBackState = MutableStateFlow(false)
     val canGoBackState: StateFlow<Boolean> = _canGoBackState.asStateFlow()
@@ -130,7 +136,18 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
 
     fun pinnedSinceElapsedMs(): Long = pinnedSinceElapsedMs
 
+    fun lastAccessedElapsedMs(): Long = lastAccessedElapsedMs
+
+    fun isVisibleInForeground(): Boolean = pinnedWebView?.visibility == View.VISIBLE
+
     fun hasStateBackup(): Boolean = savedStateBackup != null
+
+    fun clearCachedSnapshot() {
+        val prev = _continuityState.value
+        if (prev.cachedSnapshot != null) {
+            _continuityState.value = prev.copy(cachedSnapshot = null)
+        }
+    }
 
     fun currentUrl(): String {
         val live = pinnedWebView?.url?.takeIf { RetainedWebViewManager.isSafeHttpUrl(it) }
@@ -238,16 +255,24 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
                     showingSnapshotShield = true,
                     statusMessage = "Reconnecting • Updating ${workspace.displayName}..."
                 )
-                mainFrameFailedInCurrentLoad = false
-                webView.loadUrl(targetUrl)
+                WebViewOfflineCacheHelper.runOnMainThread(delayMs = 650L) {
+                    try {
+                        mainFrameFailedInCurrentLoad = false
+                        webView.loadUrl(targetUrl)
+                    } catch (_: Exception) {
+                    }
+                }
             }
-        } else if (prev.status != OfflineRecoveryStatus.ONLINE) {
-            _continuityState.value = prev.copy(
-                isOnline = true,
-                status = OfflineRecoveryStatus.RESTORED,
-                showingSnapshotShield = false,
-                statusMessage = "Back online • ${workspace.displayName} ready"
-            )
+        } else {
+            WebViewOfflineCacheHelper.dispatchBrowserOnlineEvent(webView)
+            if (prev.status != OfflineRecoveryStatus.ONLINE) {
+                _continuityState.value = prev.copy(
+                    isOnline = true,
+                    status = OfflineRecoveryStatus.RESTORED,
+                    showingSnapshotShield = false,
+                    statusMessage = "Back online • ${workspace.displayName} ready"
+                )
+            }
         }
     }
 
@@ -327,16 +352,7 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
     }
 
     fun reloadCurrentPage() {
-        pinnedWebView?.let { wv ->
-            WebViewOfflineCacheHelper.runOnMainThread {
-                val live = wv.url
-                if (!live.isNullOrBlank() && RetainedWebViewManager.isSafeHttpUrl(live)) {
-                    wv.reload()
-                } else {
-                    wv.loadUrl(currentLoadedUrl.ifBlank { workspace.defaultShortcut.url })
-                }
-            }
-        }
+        reloadOrRetryLatest()
     }
 
     fun goBack(): Boolean {
@@ -363,7 +379,6 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
 
     fun dispatchKeepAliveHeartbeat() {
         WebViewOfflineCacheHelper.dispatchKeepAliveHeartbeat(pinnedWebView)
-        flushCookies()
     }
 
     fun saveStateBackup() {
@@ -374,6 +389,7 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
     }
 
     fun detachActivityContext() {
+        pageEventCallback = null
         WebViewOfflineCacheHelper.detachActivityContext(pinnedWebView)
     }
 
@@ -381,7 +397,9 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
         val oldView = pinnedWebView ?: return
         saveStateBackup()
         pinnedWebView = null
+        pageEventCallback = null
         pinnedSinceElapsedMs = 0L
+        lastAccessedElapsedMs = 0L
         currentLoadedUrl = ""
         WebViewOfflineCacheHelper.runOnMainThread {
             try {
@@ -414,34 +432,36 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
     private fun injectNotificationShim(webView: WebView?, pageUrl: String? = null) {
         val target = webView ?: return
         val candidateUrl = pageUrl ?: try { target.url.orEmpty() } catch (_: Exception) { "" }
-        // Only inject authenticated notification nonce into verified HTTPS pages for this workspace domain
+        // Only inject per-session authenticated notification nonce into verified HTTPS pages for this workspace domain
         if (!RetainedWebViewManager.isHostMatchingDomain(candidateUrl, workspace.hostDomain, requireHttps = true)) {
             return
         }
-        val prefix = PulseNotificationManager.buildAuthenticatedConsolePrefix()
-        val workspaceName = workspace.displayName
-        val tagDefault = "${workspace.id}_web"
+        val quotedPrefix = JSONObject.quote(WebViewSecurityPolicy.buildScopedConsolePrefix(bridgeNonce))
+        val quotedWorkspaceName = JSONObject.quote(workspace.displayName)
+        val quotedTagDefault = JSONObject.quote("${workspace.id}_web")
         val js = """
             (function() {
               try {
                 if (window.__agWorkspaceNotifyShimmed) { return; }
                 window.__agWorkspaceNotifyShimmed = true;
                 var nativeConsoleInfo = console.info.bind(console);
+                var defaultTitle = $quotedWorkspaceName;
+                var defaultTag = $quotedTagDefault;
                 function emitWorkspaceNotify(title, options) {
                   try {
                     var opts = options || {};
                     var payload = {
-                      title: String(title || '$workspaceName').slice(0, 120),
+                      title: String(title || defaultTitle).slice(0, 120),
                       body: String(opts.body || '').slice(0, 360),
-                      tag: String(opts.tag || '$tagDefault').slice(0, 64)
+                      tag: String(opts.tag || defaultTag).slice(0, 64)
                     };
-                    nativeConsoleInfo('$prefix' + JSON.stringify(payload));
+                    nativeConsoleInfo($quotedPrefix + JSON.stringify(payload));
                   } catch (e) {}
                 }
                 function WorkspaceNotification(title, options) {
-                  this.title = String(title || '$workspaceName');
+                  this.title = String(title || defaultTitle);
                   this.body = String((options && options.body) || '');
-                  this.tag = String((options && options.tag) || '$tagDefault');
+                  this.tag = String((options && options.tag) || defaultTag);
                   emitWorkspaceNotify(this.title, options);
                 }
                 WorkspaceNotification.permission = 'granted';
@@ -481,16 +501,34 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
     }
 
     fun clearSensitiveBrowsingData(context: Context? = null) {
+        _continuityState.value = WebViewContinuityState()
+        _canGoBackState.value = false
         val oldView = pinnedWebView
         pinnedWebView = null
+        pageEventCallback = null
+        bridgeNonce = WebViewSecurityPolicy.createScopedBridgeNonce()
+        currentLoadedUrl = ""
+        lastGoodUrl = workspace.defaultShortcut.url
+        mainFrameFailedInCurrentLoad = false
+        savedStateBackup = null
+        pendingRestoreScroll = null
+        pinnedSinceElapsedMs = 0L
+        lastAccessedElapsedMs = 0L
+        _activeShortcutId.value = workspace.defaultShortcut.id
+        _isDesktopModeState.value = false
+        WebViewOfflineCacheHelper.runOnMainThread {
+            try {
+                oldView?.stopLoading()
+                oldView?.loadUrl("about:blank")
+                oldView?.clearCache(true)
+                oldView?.clearHistory()
+                oldView?.clearFormData()
+                (oldView?.parent as? ViewGroup)?.removeView(oldView)
+                oldView?.destroy()
+            } catch (_: Exception) {
+            }
+        }
         try {
-            oldView?.stopLoading()
-            oldView?.loadUrl("about:blank")
-            oldView?.clearCache(true)
-            oldView?.clearHistory()
-            oldView?.clearFormData()
-            (oldView?.parent as? ViewGroup)?.removeView(oldView)
-            oldView?.destroy()
             val cookieManager = CookieManager.getInstance()
             cookieManager.removeSessionCookies(null)
             cookieManager.removeAllCookies(null)
@@ -501,19 +539,6 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
             }
         } catch (_: Exception) {
         }
-        _continuityState.value.cachedSnapshot?.let { bmp ->
-            if (!bmp.isRecycled) bmp.recycle()
-        }
-        currentLoadedUrl = ""
-        lastGoodUrl = workspace.defaultShortcut.url
-        mainFrameFailedInCurrentLoad = false
-        savedStateBackup = null
-        pendingRestoreScroll = null
-        pinnedSinceElapsedMs = 0L
-        _activeShortcutId.value = workspace.defaultShortcut.id
-        _isDesktopModeState.value = false
-        _continuityState.value = WebViewContinuityState()
-        _canGoBackState.value = false
         _rendererGeneration.value = _rendererGeneration.value + 1
         WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
     }
@@ -525,9 +550,12 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
         onPageEvent: (String) -> Unit
     ): WebView {
         domLagBoosterActive = domLagBooster
+        pageEventCallback = onPageEvent
+        lastAccessedElapsedMs = android.os.SystemClock.elapsedRealtime()
         val webView = pinnedWebView?.also {
             WebViewOfflineCacheHelper.attachActivityContext(it, context)
         } ?: WebViewOfflineCacheHelper.createDisplayAwareWebView(context).apply {
+            bridgeNonce = WebViewSecurityPolicy.createScopedBridgeNonce()
             try {
                 WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
             } catch (_: Exception) {
@@ -623,8 +651,14 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
                     val raw = consoleMessage?.message()
                     if (raw != null && raw.startsWith(PulseNotificationManager.WEB_NOTIFY_CONSOLE_PREFIX)) {
                         val activePageUrl = try { pinnedWebView?.url.orEmpty() } catch (_: Exception) { "" }
-                        if (RetainedWebViewManager.isHostMatchingDomain(activePageUrl, workspace.hostDomain, requireHttps = true)) {
-                            val parsed = PulseNotificationManager.parseAuthenticatedWebNotificationPayload(raw)
+                        val sourceMatchesTopLevel = WebViewSecurityPolicy.isSameOriginSource(
+                            consoleMessage.sourceId(),
+                            activePageUrl
+                        )
+                        if (sourceMatchesTopLevel &&
+                            RetainedWebViewManager.isHostMatchingDomain(activePageUrl, workspace.hostDomain, requireHttps = true)
+                        ) {
+                            val parsed = WebViewSecurityPolicy.parseScopedWebNotificationPayload(raw, bridgeNonce)
                             if (parsed != null) {
                                 RetainedWebViewManager.onWebNotificationReceived?.invoke(
                                     parsed.title,
@@ -676,7 +710,6 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
                         lastGoodUrl = url
                         if (RetainedWebViewManager.isHostMatchingDomain(url, workspace.hostDomain, requireHttps = true)) {
                             updateShortcutFromUrl(url)
-                            injectNotificationShim(view, url)
                         }
                     }
                 }
@@ -726,7 +759,7 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
                     error: SslError?
                 ) {
                     handler?.cancel()
-                    onPageEvent("Blocked untrusted SSL certificate in ${workspace.displayName} workspace.")
+                    pageEventCallback?.invoke("Blocked untrusted SSL certificate in ${workspace.displayName} workspace.")
                 }
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -738,7 +771,9 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
                         if (!_isDesktopModeState.value) {
                             RetainedWebViewManager.injectMobileLayoutFix(view)
                         }
-                        applyLagBooster(domLagBoosterActive)
+                        if (RetainedWebViewManager.isHostMatchingDomain(url.orEmpty(), workspace.hostDomain, requireHttps = true)) {
+                            injectNotificationShim(view, url)
+                        }
                     }
                 }
 
@@ -769,6 +804,7 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
                             pendingRestoreScroll = null
                             WebViewOfflineCacheHelper.restoreScrollOffset(view, sx, sy)
                         }
+                        captureLatestSnapshotIfHealthy(view)
                     }
                     if (!isErrorPage) {
                         if (!_isDesktopModeState.value) {
@@ -797,7 +833,7 @@ class PinnedWebWorkspaceSession(val workspace: DevWebWorkspace) {
                     }
                     _rendererGeneration.value = _rendererGeneration.value + 1
                     WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
-                    onPageEvent("${workspace.displayName} renderer recovered at your last page.")
+                    pageEventCallback?.invoke("${workspace.displayName} renderer recovered at your last page.")
                     return true
                 }
             }
@@ -863,6 +899,10 @@ object DevWebWorkspaceRegistry {
 
     fun saveAllStateBackups() {
         sessions.values.forEach { if (it.isPinnedInRam()) it.saveStateBackup() }
+    }
+
+    fun clearAllCachedSnapshots() {
+        sessions.values.forEach { it.clearCachedSnapshot() }
     }
 
     fun detachActivityContextsAll() {

@@ -1,3 +1,28 @@
+# Antigravity Pulse v1.2.8 Release Notes
+
+**Antigravity Pulse v1.2.8** is a major security, reliability, and performance release across the updater, WebView workspaces, Biometric Lock, Cloud Sync, and Desktop Phone Bridge pairing.
+
+It upgrades cleanly in place over v1.2.7 (and earlier v1.x releases) with no uninstall and no data loss.
+
+---
+
+## What's Fixed in v1.2.8
+
+### 1. Security & Updater Hardening
+- **Cryptographically Verified In-App Updates**: Pins update URLs to this repository, guards against tag path traversal, and verifies downloaded APK package ID, anti-downgrade version code, and signing certificate SHA-256 before launching the installer.
+- **Hardened Release Build & WebViews**: Enables R8 code/resource shrinking, strips debug App Check from release builds, disables third-party cookies in Pulse Browser, hardens SSRF/URL guards, and secures workspace notification bridges with per-WebView nonces and origin checks.
+- **Biometric Lock & Encrypted Tokens**: Removes the sensor-error bypass button on Biometric Lock, suppresses overlays/focus while locked, encrypts pairing tokens with Android Keystore AES-256-GCM, and masks token input.
+
+### 2. End-to-End Desktop Pairing & Cloud Sync Reliability
+- **Working Desktop QR Pairing**: Android now authenticates directly with Antigravity Pulse Desktop's companion bridge using the scanned token (never persisting secrets to history or notifications), wires the RAM keep-alive toggle, and supports deleting individual saved hosts.
+- **Reliable Cloud Sync Re-Sign-In**: Fixes Firestore becoming permanently unusable after signing out and signing back in during the same session, and cuts cloud sync round-trips in half.
+
+### 3. Memory, Battery & Compose Performance
+- **Smart Memory Eviction & Battery Savings**: Adds `onTrimMemory` LRU eviction and a 6-tab live cap in Pulse Browser, demotes background WebViews to `RENDERER_PRIORITY_BOUND`, fixes Activity/WebView leaks and recycled-bitmap crashes, fixes CameraX QR scanner disposal, and replaces 45-second keep-alive notification polling with reactive updates.
+- **Smoother UI**: Caches resolved theme palettes and frosted-glass shaders (`drawWithCache`), eliminates drag recomposition storms on the movable handle, and makes Lag Booster cleanly reversible.
+
+---
+
 # Antigravity Pulse v1.2.7 Release Notes
 
 **Antigravity Pulse v1.2.7** fixes the unreadable in-app notification banner, fixes Google Sign-In not sticking or syncing after account selection, and removes the Firestore label from Cloud Sync.

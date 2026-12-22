@@ -63,9 +63,10 @@ fun AntigravityPulseTheme(
     }
 
     // Blend Material You dynamic wallpaper accent seamlessly while keeping pure #000000 OLED black
+    // and resolving SYSTEM dark/light mode explicitly onto resolvedIsLightMode.
     val effectiveAppearance = remember(appearance, isDark, dynamicScheme) {
         appearance.copy(
-            themeMode = if (isDark) AntigravityThemeMode.DARK else AntigravityThemeMode.LIGHT,
+            resolvedIsLightMode = !isDark,
             accentHex = dynamicScheme?.primary?.toHexString() ?: appearance.accentHex
         )
     }

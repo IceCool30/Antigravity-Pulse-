@@ -34,10 +34,14 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import android.os.SystemClock
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +55,7 @@ import com.example.data.remote.PinnedWorkspaceRamStatus
 import com.example.data.remote.WorkspaceMemoryKeepAliveCoordinator
 import com.example.ui.theme.AppearanceSettings
 import com.example.ui.theme.LocalAppearanceSettings
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -82,6 +87,15 @@ internal fun SettingsKeepAliveSection(
     }
     val pinnedWorkspaces = remember(statuses) {
         statuses.filter { it.isPinnedInRam }
+    }
+    var nowElapsedMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(pinnedWorkspaces.isNotEmpty()) {
+        if (!pinnedWorkspaces.isNotEmpty()) return@LaunchedEffect
+        nowElapsedMs = SystemClock.elapsedRealtime()
+        while (true) {
+            delay(60_000L)
+            nowElapsedMs = SystemClock.elapsedRealtime()
+        }
     }
 
     Column(
@@ -176,6 +190,7 @@ internal fun SettingsKeepAliveSection(
                         pinnedWorkspaces.forEach { item ->
                             PinnedWorkspaceRamChip(
                                 status = item,
+                                nowElapsedMs = nowElapsedMs,
                                 elevated = elevated,
                                 border = border,
                                 fg = fg,
@@ -296,6 +311,7 @@ internal fun SettingsKeepAliveSection(
 @Composable
 private fun PinnedWorkspaceRamChip(
     status: PinnedWorkspaceRamStatus,
+    nowElapsedMs: Long,
     elevated: Color,
     border: Color,
     fg: Color,
@@ -303,8 +319,11 @@ private fun PinnedWorkspaceRamChip(
     successGreen: Color,
     onRelease: () -> Unit
 ) {
-    val durationLabel = remember(status.pinnedSinceElapsedMs) {
-        WorkspaceMemoryKeepAliveCoordinator.formatPinnedDuration(status.pinnedSinceElapsedMs)
+    val durationLabel = remember(status.pinnedSinceElapsedMs, nowElapsedMs) {
+        WorkspaceMemoryKeepAliveCoordinator.formatPinnedDuration(
+            pinnedSinceElapsedMs = status.pinnedSinceElapsedMs,
+            nowElapsedMs = nowElapsedMs
+        )
     }
     val subtitle = if (status.detail.isNotBlank()) status.detail else durationLabel
 

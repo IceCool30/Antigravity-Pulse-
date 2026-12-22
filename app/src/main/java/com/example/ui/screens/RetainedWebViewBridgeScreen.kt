@@ -56,12 +56,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -118,6 +119,7 @@ fun RetainedWebViewBridgeScreen(
     var urlInput by rememberSaveable(effectiveEndpoint) {
         mutableStateOf(effectiveEndpoint)
     }
+    var urlValidationError by remember { mutableStateOf<String?>(null) }
 
     // As soon as the saved remote endpoint is restored from Room or prefs, load it if idle
     // without ever reloading an already-live session.
@@ -151,8 +153,21 @@ fun RetainedWebViewBridgeScreen(
                 ) {
                     OutlinedTextField(
                         value = urlInput,
-                        onValueChange = { urlInput = it },
+                        onValueChange = {
+                            urlInput = it
+                            urlValidationError = null
+                        },
                         label = { Text("Antigravity Remote URL") },
+                        isError = urlValidationError != null,
+                        supportingText = urlValidationError?.let { err ->
+                            {
+                                Text(
+                                    text = err,
+                                    color = appearance.errorColor,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier
                             .weight(1f)
@@ -185,12 +200,17 @@ fun RetainedWebViewBridgeScreen(
                     IconButton(
                         onClick = {
                             val clean = urlInput.trim()
-                            RetainedWebViewManager.reloadOrForceLoadUrl(
-                                url = clean,
-                                domLagBooster = telemetry.domLagBoosterEnabled
-                            )
                             if (RetainedWebViewManager.isSafeHttpUrl(clean)) {
+                                urlValidationError = null
+                                RetainedWebViewManager.reloadOrForceLoadUrl(
+                                    url = clean,
+                                    domLagBooster = telemetry.domLagBoosterEnabled
+                                )
                                 onSaveAndConnectUrl(clean)
+                            } else {
+                                val msg = "Enter a valid https:// or http:// Remote URL."
+                                urlValidationError = msg
+                                onJsBridgeEvent(msg)
                             }
                         },
                         modifier = Modifier
@@ -340,61 +360,70 @@ private fun NativeWelcomeLandingScreen(
     var selectedGuideTab by rememberSaveable { mutableIntStateOf(0) }
     val activeAccent = if (selectedGuideTab == 0) accent else aiStudioAccent
 
-    val remoteGuideItems = listOf(
-        WelcomeGuideItem(
-            icon = Icons.Default.QrCodeScanner,
-            title = "Connect in seconds",
-            detail = "Paste your Remote URL or scan a pairing QR code from your workstation."
-        ),
-        WelcomeGuideItem(
-            icon = Icons.Default.TouchApp,
-            title = "Floating side handle",
-            detail = "Drag the translucent edge pill anywhere to switch tabs, reload, or adjust settings."
-        ),
-        WelcomeGuideItem(
-            icon = Icons.Default.Mic,
-            title = "Voice, files & offline cache",
-            detail = "Dictate with your mic, attach files via +, and keep your screen visible if signal drops."
+    val remoteGuideItems = remember {
+        listOf(
+            WelcomeGuideItem(
+                icon = Icons.Default.QrCodeScanner,
+                title = "Connect in seconds",
+                detail = "Paste your Remote URL or scan a pairing QR code from your workstation."
+            ),
+            WelcomeGuideItem(
+                icon = Icons.Default.TouchApp,
+                title = "Floating side handle",
+                detail = "Drag the translucent edge pill anywhere to switch tabs, reload, or adjust settings."
+            ),
+            WelcomeGuideItem(
+                icon = Icons.Default.Mic,
+                title = "Voice, files & offline cache",
+                detail = "Dictate with your mic, attach files via +, and keep your screen visible if signal drops."
+            )
         )
-    )
+    }
 
-    val aiStudioGuideItems = listOf(
-        WelcomeGuideItem(
-            icon = Icons.Default.AutoAwesome,
-            title = "Fullscreen AI Studio",
-            detail = "Open aistudio.google.com edge-to-edge without browser bars or tab reloads."
-        ),
-        WelcomeGuideItem(
-            icon = Icons.Default.Dashboard,
-            title = "One-tap workspace shortcuts",
-            detail = "Tap the side handle anytime for Prompts, Build Apps, and your Drive Library."
-        ),
-        WelcomeGuideItem(
-            icon = Icons.Default.CloudDone,
-            title = "RAM-pinned continuity",
-            detail = "Switch between Remote and AI Studio freely while keeping your live session intact."
+    val aiStudioGuideItems = remember {
+        listOf(
+            WelcomeGuideItem(
+                icon = Icons.Default.AutoAwesome,
+                title = "Fullscreen AI Studio",
+                detail = "Open aistudio.google.com edge-to-edge without browser bars or tab reloads."
+            ),
+            WelcomeGuideItem(
+                icon = Icons.Default.Dashboard,
+                title = "One-tap workspace shortcuts",
+                detail = "Tap the side handle anytime for Prompts, Build Apps, and your Drive Library."
+            ),
+            WelcomeGuideItem(
+                icon = Icons.Default.CloudDone,
+                title = "RAM-pinned continuity",
+                detail = "Switch between Remote and AI Studio freely while keeping your live session intact."
+            )
         )
-    )
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(bg)
-            .drawBehind {
-                // Subtle editorial radial aura at the top — calibrated separately for Light & Dark
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            activeAccent.copy(alpha = if (isLightMode) 0.08f else 0.11f),
-                            activeAccent.copy(alpha = if (isLightMode) 0.02f else 0.03f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.5f, size.height * 0.14f),
-                        radius = size.width * 0.78f
+            .drawWithCache {
+                // Subtle editorial radial aura at the top — cached across frames
+                val center = Offset(size.width * 0.5f, size.height * 0.14f)
+                val radius = size.width * 0.78f
+                val auraBrush = Brush.radialGradient(
+                    colors = listOf(
+                        activeAccent.copy(alpha = if (isLightMode) 0.08f else 0.11f),
+                        activeAccent.copy(alpha = if (isLightMode) 0.02f else 0.03f),
+                        Color.Transparent
                     ),
-                    radius = size.width * 0.78f,
-                    center = Offset(size.width * 0.5f, size.height * 0.14f)
+                    center = center,
+                    radius = radius.coerceAtLeast(1f)
                 )
+                onDrawBehind {
+                    drawCircle(
+                        brush = auraBrush,
+                        radius = radius,
+                        center = center
+                    )
+                }
             }
             .testTag("native_welcome_screen")
     ) {
@@ -742,33 +771,41 @@ private fun WelcomeBrandEmblem(
             .border(1.dp, border.copy(alpha = if (isLightMode) 0.85f else 0.65f), emblemShape),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.size(28.dp)) {
-            val w = size.width
-            val h = size.height
-            // Crisp Antigravity pulse waveform & orbital arc drawn at full native DPI
-            drawCircle(
-                color = accent.copy(alpha = if (isLightMode) 0.30f else 0.22f),
-                radius = w * 0.46f,
-                style = Stroke(width = 1.6.dp.toPx())
-            )
-            val pulsePath = Path().apply {
-                moveTo(w * 0.14f, h * 0.56f)
-                lineTo(w * 0.34f, h * 0.56f)
-                lineTo(w * 0.45f, h * 0.24f)
-                lineTo(w * 0.57f, h * 0.76f)
-                lineTo(w * 0.68f, h * 0.50f)
-                lineTo(w * 0.86f, h * 0.50f)
-            }
-            drawPath(
-                path = pulsePath,
-                color = accent,
-                style = Stroke(
-                    width = 2.4.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
-        }
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .drawWithCache {
+                    val w = size.width
+                    val h = size.height
+                    val ringStroke = Stroke(width = 1.6.dp.toPx())
+                    val ringColor = accent.copy(alpha = if (isLightMode) 0.30f else 0.22f)
+                    val pulseStroke = Stroke(
+                        width = 2.4.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                    val pulsePath = Path().apply {
+                        moveTo(w * 0.14f, h * 0.56f)
+                        lineTo(w * 0.34f, h * 0.56f)
+                        lineTo(w * 0.45f, h * 0.24f)
+                        lineTo(w * 0.57f, h * 0.76f)
+                        lineTo(w * 0.68f, h * 0.50f)
+                        lineTo(w * 0.86f, h * 0.50f)
+                    }
+                    onDrawBehind {
+                        drawCircle(
+                            color = ringColor,
+                            radius = w * 0.46f,
+                            style = ringStroke
+                        )
+                        drawPath(
+                            path = pulsePath,
+                            color = accent,
+                            style = pulseStroke
+                        )
+                    }
+                }
+        )
     }
 }
 

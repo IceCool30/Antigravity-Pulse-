@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -67,6 +68,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.BuildConfig
 import com.example.data.remote.RetainedWebViewManager
+import com.example.data.remote.WebViewSecurityPolicy
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.LocalAppearanceSettings
@@ -260,15 +262,101 @@ fun QrPairingScannerDialog(
     var torchEnabled by remember { mutableStateOf(false) }
     var activeCamera by remember { mutableStateOf<Camera?>(null) }
     var boundCameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var boundImageAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var statusMessage by remember { mutableStateOf(defaultPromptMessage) }
     var pendingScannedPayload by remember { mutableStateOf<ParsedPairingPayload?>(null) }
+    var allowPublicCleartextHttp by remember { mutableStateOf(false) }
     val scanDelivered = remember { AtomicBoolean(false) }
+    val isDisposed = remember { AtomicBoolean(false) }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val barcodeScanner = remember {
         val options = BarcodeScannerOptions.Builder()
             .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
             .build()
         BarcodeScanning.getClient(options)
+    }
+
+    fun bindCameraUseCases(ctx: android.content.Context, previewView: PreviewView) {
+        if (isDisposed.get() || pendingScannedPayload != null) return
+        val mainExecutor = ContextCompat.getMainExecutor(ctx)
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+        cameraProviderFuture.addListener({
+            if (isDisposed.get() || pendingScannedPayload != null) return@addListener
+            try {
+                val cameraProvider = cameraProviderFuture.get()
+                if (isDisposed.get() || pendingScannedPayload != null) return@addListener
+                boundCameraProvider = cameraProvider
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+
+                val imageAnalysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+
+                imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
+                    val mediaImage = imageProxy.image
+                    if (mediaImage != null && !isDisposed.get() && !scanDelivered.get()) {
+                        val inputImage = InputImage.fromMediaImage(
+                            mediaImage,
+                            imageProxy.imageInfo.rotationDegrees
+                        )
+                        try {
+                            barcodeScanner.process(inputImage)
+                                .addOnSuccessListener { barcodes ->
+                                    if (isDisposed.get() || scanDelivered.get()) return@addOnSuccessListener
+                                    for (barcode in barcodes) {
+                                        val raw = barcode.rawValue ?: continue
+                                        val parsed = parseAntigravityPairingPayload(raw)
+                                        if (parsed != null && scanDelivered.compareAndSet(false, true)) {
+                                            mainExecutor.execute {
+                                                if (!isDisposed.get()) {
+                                                    allowPublicCleartextHttp = false
+                                                    pendingScannedPayload = parsed
+                                                }
+                                            }
+                                            break
+                                        } else if (parsed == null) {
+                                            mainExecutor.execute {
+                                                if (!isDisposed.get() && !scanDelivered.get()) {
+                                                    statusMessage = "QR detected, waiting for valid https://, http://, or Antigravity pairing payload..."
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .addOnCompleteListener {
+                                    imageProxy.close()
+                                }
+                        } catch (_: Exception) {
+                            imageProxy.close()
+                        }
+                    } else {
+                        imageProxy.close()
+                    }
+                }
+
+                boundImageAnalysis?.clearAnalyzer()
+                boundImageAnalysis = imageAnalysis
+                cameraProvider.unbindAll()
+                activeCamera = cameraProvider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    imageAnalysis
+                )
+            } catch (e: Exception) {
+                if (BuildConfig.DEBUG) {
+                    Log.e(QR_TAG, "Failed to bind CameraX QR scanner", e)
+                }
+                mainExecutor.execute {
+                    if (!isDisposed.get()) {
+                        statusMessage = "Camera preview unavailable on this device."
+                    }
+                }
+            }
+        }, mainExecutor)
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -283,12 +371,39 @@ fun QrPairingScannerDialog(
         }
     }
 
+    // Pause CameraX + ML Kit analysis while confirmation dialog is open to save battery;
+    // rebind cleanly only if user taps "Scan Again".
+    LaunchedEffect(pendingScannedPayload, hasCameraPermission) {
+        if (pendingScannedPayload != null) {
+            try {
+                boundImageAnalysis?.clearAnalyzer()
+                boundCameraProvider?.unbindAll()
+                activeCamera = null
+                torchEnabled = false
+            } catch (_: Exception) {
+            }
+        } else if (hasCameraPermission && !isDisposed.get()) {
+            previewViewRef?.let { pv ->
+                bindCameraUseCases(context, pv)
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
+            try {
+                boundImageAnalysis?.clearAnalyzer()
+            } catch (_: Exception) {
+            }
             try {
                 boundCameraProvider?.unbindAll()
             } catch (_: Exception) {
             }
+            boundImageAnalysis = null
+            boundCameraProvider = null
+            activeCamera = null
+            previewViewRef = null
             try {
                 barcodeScanner.close()
             } catch (_: Exception) {
@@ -382,63 +497,8 @@ fun QrPairingScannerDialog(
                                 val previewView = PreviewView(ctx).apply {
                                     scaleType = PreviewView.ScaleType.FILL_CENTER
                                 }
-                                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                                cameraProviderFuture.addListener({
-                                    try {
-                                        val cameraProvider = cameraProviderFuture.get()
-                                        boundCameraProvider = cameraProvider
-                                        val preview = Preview.Builder().build().also {
-                                            it.surfaceProvider = previewView.surfaceProvider
-                                        }
-
-                                        val imageAnalysis = ImageAnalysis.Builder()
-                                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                            .build()
-
-                                        imageAnalysis.setAnalyzer(analyzerExecutor) { imageProxy ->
-                                            val mediaImage = imageProxy.image
-                                            if (mediaImage != null && !scanDelivered.get()) {
-                                                val inputImage = InputImage.fromMediaImage(
-                                                    mediaImage,
-                                                    imageProxy.imageInfo.rotationDegrees
-                                                )
-                                                barcodeScanner.process(inputImage)
-                                                    .addOnSuccessListener { barcodes ->
-                                                        for (barcode in barcodes) {
-                                                            val raw = barcode.rawValue ?: continue
-                                                            val parsed = parseAntigravityPairingPayload(raw)
-                                                            if (parsed != null && scanDelivered.compareAndSet(false, true)) {
-                                                                ContextCompat.getMainExecutor(ctx).execute {
-                                                                    pendingScannedPayload = parsed
-                                                                }
-                                                                break
-                                                            } else if (parsed == null) {
-                                                                statusMessage = "QR detected, waiting for valid https://, http://, or Antigravity pairing payload..."
-                                                            }
-                                                        }
-                                                    }
-                                                    .addOnCompleteListener {
-                                                        imageProxy.close()
-                                                    }
-                                            } else {
-                                                imageProxy.close()
-                                            }
-                                        }
-
-                                        cameraProvider.unbindAll()
-                                        activeCamera = cameraProvider.bindToLifecycle(
-                                            lifecycleOwner,
-                                            CameraSelector.DEFAULT_BACK_CAMERA,
-                                            preview,
-                                            imageAnalysis
-                                        )
-                                    } catch (e: Exception) {
-                                        if (BuildConfig.DEBUG) {
-                                            Log.e(QR_TAG, "Failed to bind CameraX QR scanner", e)
-                                        }
-                                        statusMessage = "Camera preview unavailable on this device."
-                                    }
-                                }, ContextCompat.getMainExecutor(ctx))
+                                previewViewRef = previewView
+                                bindCameraUseCases(ctx, previewView)
                                 previewView
                             },
                             modifier = Modifier.fillMaxSize()
@@ -472,11 +532,25 @@ fun QrPairingScannerDialog(
                             // Explicit preview & confirmation gate to prevent drive-by QR phishing/auto-connect
                             val scanned = pendingScannedPayload!!
                             val sanitizedDisplayUrl = remember(scanned.endpointUrl) {
-                                RetainedWebViewManager.stripSensitiveUrlCredentials(scanned.endpointUrl)
+                                WebViewSecurityPolicy.stripSensitiveQueryParams(
+                                    scanned.endpointUrl,
+                                    redactForDisplay = true
+                                ).ifBlank {
+                                    RetainedWebViewManager.stripSensitiveUrlCredentials(scanned.endpointUrl)
+                                }
                             }
                             val isHttpsEndpoint = remember(scanned.endpointUrl) {
                                 scanned.endpointUrl.lowercase().startsWith("https://")
                             }
+                            val isPrivateLanOrLoopback = remember(scanned.endpointUrl) {
+                                val parsedHost = try {
+                                    Uri.parse(scanned.endpointUrl).host.orEmpty()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                WebViewSecurityPolicy.isPrivateOrLoopbackHost(parsedHost)
+                            }
+                            val isPublicCleartextHttp = !isHttpsEndpoint && !isPrivateLanOrLoopback
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -551,9 +625,31 @@ fun QrPairingScannerDialog(
                                         }
                                     }
 
-                                    if (!isHttpsEndpoint) {
+                                    if (isPublicCleartextHttp) {
                                         Text(
-                                            text = "Warning: This QR code uses an unencrypted HTTP address. Only connect on a trusted private network.",
+                                            text = "Security Warning: This public host uses unencrypted HTTP (not HTTPS or a private LAN/Tailscale IP). Traffic and credentials can be intercepted on public networks.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = appearance.errorColor
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Checkbox(
+                                                checked = allowPublicCleartextHttp,
+                                                onCheckedChange = { allowPublicCleartextHttp = it },
+                                                modifier = Modifier.testTag("qr_allow_insecure_http_checkbox")
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = "I understand this public HTTP host is unencrypted",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = fg
+                                            )
+                                        }
+                                    } else if (!isHttpsEndpoint) {
+                                        Text(
+                                            text = "Note: Unencrypted local/LAN HTTP address. Only connect on a trusted private network.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = appearance.errorColor
                                         )
@@ -565,6 +661,7 @@ fun QrPairingScannerDialog(
                                     ) {
                                         OutlinedButton(
                                             onClick = {
+                                                allowPublicCleartextHttp = false
                                                 pendingScannedPayload = null
                                                 scanDelivered.set(false)
                                                 statusMessage = defaultPromptMessage
@@ -577,6 +674,7 @@ fun QrPairingScannerDialog(
                                         }
                                         Button(
                                             onClick = { onPairingScanned(scanned) },
+                                            enabled = !isPublicCleartextHttp || allowPublicCleartextHttp,
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = accent,
                                                 contentColor = appearance.onAccentColor

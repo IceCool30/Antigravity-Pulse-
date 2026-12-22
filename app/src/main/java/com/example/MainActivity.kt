@@ -74,11 +74,13 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Fullscreen
@@ -128,6 +130,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -136,12 +139,15 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -149,6 +155,9 @@ import androidx.compose.ui.zIndex
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.BuildConfig
@@ -168,6 +177,7 @@ import com.example.data.remote.T3CodePinnedWebViewManager
 import com.example.data.remote.WebViewOfflineCacheHelper
 import com.example.data.remote.WorkspaceMemoryKeepAliveCoordinator
 import com.example.notifications.PulseNotificationManager
+import com.example.security.TokenCryptoHelper
 import com.example.service.WorkspaceKeepAliveService
 import com.example.updater.UpdateCheckResult
 import com.example.updater.UpdateChecker
@@ -288,12 +298,15 @@ class MainActivity : FragmentActivity() {
                                 Modifier
                                     .fillMaxSize()
                                     .clearAndSetSemantics {}
+                                    .focusProperties { canFocus = false }
+                                    .onPreviewKeyEvent { true }
                             } else {
                                 Modifier.fillMaxSize()
                             }
                         ) {
                             AntigravityPulseApp(
                                 appearance = appearance,
+                                isLocked = isLockGateActive,
                                 onUpdateAppearance = appearanceManager::update,
                                 onSelectPreset = appearanceManager::applyPreset,
                                 onResetPreset = appearanceManager::resetToDefaultDark
@@ -327,6 +340,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         PulseNotificationManager.isAppInForeground = true
+        WorkspaceKeepAliveService.clearTimeoutExhausted()
         if (backgroundedAtElapsedMs > 0L &&
             (SystemClock.elapsedRealtime() - backgroundedAtElapsedMs) > BIOMETRIC_RELOCK_TIMEOUT_MS
         ) {
@@ -338,13 +352,18 @@ class MainActivity : FragmentActivity() {
 
     override fun onPause() {
         PulseNotificationManager.isAppInForeground = false
+        if (backgroundedAtElapsedMs == 0L) {
+            backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
+        }
         keepVisibleWorkspaceTimersAlive()
         super.onPause()
     }
 
     override fun onStop() {
         PulseNotificationManager.isAppInForeground = false
-        backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
+        if (backgroundedAtElapsedMs == 0L) {
+            backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
+        }
         WorkspaceMemoryKeepAliveCoordinator.saveAllStateBackups()
         keepVisibleWorkspaceTimersAlive()
         super.onStop()
@@ -381,12 +400,52 @@ private fun BiometricLockGateScreen(
     val biometricManager = remember { BiometricManager.from(activity) }
     val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
         BiometricManager.Authenticators.DEVICE_CREDENTIAL
-    val canAuthenticateStatus = remember { biometricManager.canAuthenticate(authenticators) }
+    var canAuthenticateStatus by remember { mutableIntStateOf(biometricManager.canAuthenticate(authenticators)) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, biometricManager) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canAuthenticateStatus = biometricManager.canAuthenticate(authenticators)
+                if (canAuthenticateStatus == BiometricManager.BIOMETRIC_SUCCESS) {
+                    authError = null
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun openDeviceLockSettings() {
+        val enrollIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Intent(Settings.ACTION_BIOMETRIC_ENROLL).apply {
+                putExtra(Settings.EXTRA_BIOMETRIC_AUTHENTICATORS_ALLOWED, authenticators)
+            }
+        } else {
+            Intent(Settings.ACTION_SECURITY_SETTINGS)
+        }
+        try {
+            activity.startActivity(enrollIntent)
+        } catch (_: Exception) {
+            try {
+                activity.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+            } catch (_: Exception) {
+                authError = "Open Android Settings -> Security to configure a screen lock or biometric unlock."
+            }
+        }
+    }
 
     fun launchBiometricPrompt() {
         authError = null
-        if (canAuthenticateStatus != BiometricManager.BIOMETRIC_SUCCESS) {
-            authError = "No fingerprint, face unlock, or screen lock is enrolled on this device."
+        val freshStatus = biometricManager.canAuthenticate(authenticators)
+        canAuthenticateStatus = freshStatus
+        if (freshStatus != BiometricManager.BIOMETRIC_SUCCESS) {
+            authError = when (freshStatus) {
+                BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
+                    "No screen lock or biometric is enrolled. Configure one in Android Security Settings to unlock."
+                else ->
+                    "Biometric authentication is currently unavailable. Tap Retry Verification."
+            }
             return
         }
         val executor = ContextCompat.getMainExecutor(activity)
@@ -525,17 +584,24 @@ private fun BiometricLockGateScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Unlock with Biometrics / PIN", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (canAuthenticateStatus == BiometricManager.BIOMETRIC_SUCCESS) {
+                            "Unlock with Biometrics / PIN"
+                        } else {
+                            "Retry Verification"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
                 }
 
-                if (canAuthenticateStatus != BiometricManager.BIOMETRIC_SUCCESS) {
+                if (canAuthenticateStatus == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED) {
                     OutlinedButton(
-                        onClick = onUnlocked,
+                        onClick = { openDeviceLockSettings() },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("biometric_fallback_continue_button")
+                            .testTag("biometric_enroll_settings_button")
                     ) {
-                        Text("Continue (No Device Lock Configured)", color = secondaryFg)
+                        Text("Configure Device Lock in Settings", color = accent, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -620,9 +686,26 @@ internal fun sanitizeDownloadFileName(rawName: String?): String {
     }
 }
 
+internal fun buildBridgeNavigationUrl(endpointUrl: String, decryptedToken: String): String {
+    val cleanBase = endpointUrl.trim()
+    val cleanToken = decryptedToken.trim()
+    if (cleanBase.isEmpty() || cleanToken.isEmpty()) return cleanBase
+    val withoutFragment = cleanBase.substringBefore('#')
+    return "$withoutFragment#token=${Uri.encode(cleanToken)}"
+}
+
+private data class PendingExternalDownloadConfirm(
+    val url: String,
+    val fileName: String,
+    val userAgent: String,
+    val mimeType: String,
+    val useExternalViewFallback: Boolean
+)
+
 @Composable
 fun AntigravityPulseApp(
     appearance: AppearanceSettings,
+    isLocked: Boolean = false,
     onUpdateAppearance: ((AppearanceSettings) -> AppearanceSettings) -> Unit,
     onSelectPreset: (com.example.ui.theme.AntigravityThemePreset) -> Unit,
     onResetPreset: () -> Unit
@@ -679,70 +762,74 @@ fun AntigravityPulseApp(
     }
 
     DisposableEffect(Unit) {
-        RetainedWebViewManager.onShowFileChooserHandler = { filePathCallback, fileChooserParams ->
-            // Always release any stale callback so WebView never deadlocks on subsequent "+" clicks
-            pendingFileCallback?.onReceiveValue(null)
-            pendingFileCallback = filePathCallback
+        val fileChooserHandler: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean =
+            handler@{ filePathCallback, fileChooserParams ->
+                // Always release any stale callback so WebView never deadlocks on subsequent "+" clicks
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = filePathCallback
 
-            try {
-                val openDocIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    addFlags(
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                    )
-
-                    val rawAccepts = fileChooserParams?.acceptTypes
-                        ?.flatMap { it.split(",") }
-                        ?.map { it.trim() }
-                        ?.filter { it.isNotEmpty() }
-                        .orEmpty()
-
-                    if (rawAccepts.isNotEmpty() && rawAccepts.none { it == "*/*" }) {
-                        val resolvedMimes = rawAccepts.mapNotNull { token ->
-                            when {
-                                token.contains("/") -> token
-                                token.startsWith(".") -> MimeTypeMap.getSingleton()
-                                    .getMimeTypeFromExtension(token.removePrefix(".").lowercase())
-                                else -> null
-                            }
-                        }.distinct()
-
-                        // Only restrict picker types when every requested type resolved to a real MIME type
-                        if (resolvedMimes.isNotEmpty() && resolvedMimes.size == rawAccepts.size) {
-                            putExtra(Intent.EXTRA_MIME_TYPES, resolvedMimes.toTypedArray())
-                        }
-                    }
-                }
-                val chooserTitle = fileChooserParams?.title?.takeIf { it.isNotBlank() }
-                    ?: "Select files from device"
-                webFilePickerLauncher.launch(Intent.createChooser(openDocIntent, chooserTitle))
-                true
-            } catch (_: Exception) {
-                // Fallback for OEM ROMs where ACTION_OPEN_DOCUMENT is unavailable
                 try {
-                    val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    val openDocIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        )
+
+                        val rawAccepts = fileChooserParams?.acceptTypes
+                            ?.flatMap { it.split(",") }
+                            ?.map { it.trim() }
+                            ?.filter { it.isNotEmpty() }
+                            .orEmpty()
+
+                        if (rawAccepts.isNotEmpty() && rawAccepts.none { it == "*/*" }) {
+                            val resolvedMimes = rawAccepts.mapNotNull { token ->
+                                when {
+                                    token.contains("/") -> token
+                                    token.startsWith(".") -> MimeTypeMap.getSingleton()
+                                        .getMimeTypeFromExtension(token.removePrefix(".").lowercase())
+                                    else -> null
+                                }
+                            }.distinct()
+
+                            // Only restrict picker types when every requested type resolved to a real MIME type
+                            if (resolvedMimes.isNotEmpty() && resolvedMimes.size == rawAccepts.size) {
+                                putExtra(Intent.EXTRA_MIME_TYPES, resolvedMimes.toTypedArray())
+                            }
+                        }
                     }
-                    webFilePickerLauncher.launch(Intent.createChooser(getContentIntent, "Select files from device"))
+                    val chooserTitle = fileChooserParams?.title?.takeIf { it.isNotBlank() }
+                        ?: "Select files from device"
+                    webFilePickerLauncher.launch(Intent.createChooser(openDocIntent, chooserTitle))
                     true
                 } catch (_: Exception) {
-                    pendingFileCallback?.onReceiveValue(null)
-                    pendingFileCallback = null
-                    false
+                    // Fallback for OEM ROMs where ACTION_OPEN_DOCUMENT is unavailable
+                    try {
+                        val getContentIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        webFilePickerLauncher.launch(Intent.createChooser(getContentIntent, "Select files from device"))
+                        true
+                    } catch (_: Exception) {
+                        pendingFileCallback?.onReceiveValue(null)
+                        pendingFileCallback = null
+                        false
+                    }
                 }
             }
-        }
+        RetainedWebViewManager.onShowFileChooserHandler = fileChooserHandler
 
         onDispose {
             pendingFileCallback?.onReceiveValue(null)
             pendingFileCallback = null
-            RetainedWebViewManager.onShowFileChooserHandler = null
+            if (RetainedWebViewManager.onShowFileChooserHandler === fileChooserHandler) {
+                RetainedWebViewManager.onShowFileChooserHandler = null
+            }
         }
     }
 
@@ -819,70 +906,186 @@ fun AntigravityPulseApp(
 
     // Explicit per-origin confirmation dialog for third-party websites requesting Microphone/Camera
     // so random sites in Pulse Browser cannot silently hijack hardware once Android permissions are granted.
-    pendingOriginMediaConfirmRequest?.let { pendingReq ->
-        val originStr = pendingReq.origin?.toString().orEmpty()
-        val displayHost = try {
-            Uri.parse(originStr).host?.takeIf { it.isNotBlank() } ?: originStr
-        } catch (_: Exception) {
-            originStr
-        }
-        val (allowedRes, _) = resolveAllowedWebResourcesAndPermissions(pendingReq.resources)
-        val asksAudio = allowedRes.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-        val asksVideo = allowedRes.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
-        val hardwareLabel = when {
-            asksAudio && asksVideo -> "Camera and Microphone"
-            asksVideo -> "Camera"
-            else -> "Microphone"
-        }
-        AlertDialog(
-            onDismissRequest = {
-                try {
-                    pendingReq.deny()
-                } catch (_: Exception) {
-                }
-                pendingOriginMediaConfirmRequest = null
-            },
-            title = {
-                Text(
-                    text = "Allow $hardwareLabel Access?",
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Text(
-                    text = "The website \"$displayHost\" wants to use your device $hardwareLabel. Only allow sites you trust."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        pendingOriginMediaConfirmRequest = null
-                        proceedWithApprovedWebMediaRequest(pendingReq)
-                    },
-                    modifier = Modifier.testTag("web_media_origin_allow_button")
-                ) {
-                    Text("Allow Once")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        try {
-                            pendingReq.deny()
-                        } catch (_: Exception) {
-                        }
-                        pendingOriginMediaConfirmRequest = null
-                    },
-                    modifier = Modifier.testTag("web_media_origin_deny_button")
-                ) {
-                    Text("Deny")
-                }
+    if (!isLocked) {
+        pendingOriginMediaConfirmRequest?.let { pendingReq ->
+            val originStr = pendingReq.origin?.toString().orEmpty()
+            val displayHost = try {
+                Uri.parse(originStr).host?.takeIf { it.isNotBlank() } ?: originStr
+            } catch (_: Exception) {
+                originStr
             }
+            val (allowedRes, _) = resolveAllowedWebResourcesAndPermissions(pendingReq.resources)
+            val asksAudio = allowedRes.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+            val asksVideo = allowedRes.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+            val hardwareLabel = when {
+                asksAudio && asksVideo -> "Camera and Microphone"
+                asksVideo -> "Camera"
+                else -> "Microphone"
+            }
+            AlertDialog(
+                onDismissRequest = {
+                    try {
+                        pendingReq.deny()
+                    } catch (_: Exception) {
+                    }
+                    pendingOriginMediaConfirmRequest = null
+                },
+                title = {
+                    Text(
+                        text = "Allow $hardwareLabel Access?",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "The website \"$displayHost\" wants to use your device $hardwareLabel. Only allow sites you trust."
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingOriginMediaConfirmRequest = null
+                            proceedWithApprovedWebMediaRequest(pendingReq)
+                        },
+                        modifier = Modifier.testTag("web_media_origin_allow_button")
+                    ) {
+                        Text("Allow Once")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            try {
+                                pendingReq.deny()
+                            } catch (_: Exception) {
+                            }
+                            pendingOriginMediaConfirmRequest = null
+                        },
+                        modifier = Modifier.testTag("web_media_origin_deny_button")
+                    ) {
+                        Text("Deny")
+                    }
+                }
+            )
+        }
+    }
+
+    var pendingDownloadConfirm by remember { mutableStateOf<PendingExternalDownloadConfirm?>(null) }
+
+    fun executeDownloadManagerRequest(
+        url: String,
+        safeFileName: String,
+        safeUserAgent: String,
+        safeMimeType: String
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val isHttpsDownload = url.trim().startsWith("https://", ignoreCase = true)
+        val allowCookieAttach = isHttpsDownload && RetainedWebViewManager.isTrustedCookieDownloadUrl(
+            downloadUrl = url,
+            activeRemoteEndpoint = latestActiveEndpoint
         )
+        return try {
+            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+            val dmReq = DownloadManager.Request(Uri.parse(url)).apply {
+                if (safeMimeType.isNotBlank()) setMimeType(safeMimeType)
+                // Strictly scope session cookies to verified HTTPS first-party workspaces
+                // or the user's own configured HTTPS remote host to prevent cookie exfiltration.
+                if (allowCookieAttach) {
+                    val cookies = try {
+                        CookieManager.getInstance().getCookie(url)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val safeCookies = cookies?.replace(Regex("[\\r\\n]"), "")?.trim()
+                    if (!safeCookies.isNullOrBlank()) {
+                        addRequestHeader("Cookie", safeCookies)
+                    }
+                }
+                if (safeUserAgent.isNotBlank()) {
+                    addRequestHeader("User-Agent", safeUserAgent)
+                }
+                setTitle(safeFileName)
+                setDescription("Downloading via Antigravity Pulse")
+                setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+                setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS,
+                    safeFileName
+                )
+            }
+            dm?.enqueue(dmReq)
+            antigravityViewModel.recordWebViewBridgeEvent("Downloading $safeFileName to Downloads...")
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    if (!isLocked) {
+        pendingDownloadConfirm?.let { req ->
+            val displayHost = try {
+                Uri.parse(req.url).host?.takeIf { it.isNotBlank() } ?: req.url
+            } catch (_: Exception) {
+                req.url
+            }
+            AlertDialog(
+                onDismissRequest = { pendingDownloadConfirm = null },
+                title = {
+                    Text(
+                        text = if (req.fileName.endsWith(".apk", ignoreCase = true)) {
+                            "Confirm APK Download?"
+                        } else {
+                            "Open External Download?"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Do you want to download \"${req.fileName}\" from $displayHost? Only download files from hosts you trust."
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            pendingDownloadConfirm = null
+                            val enqueued = if (!req.useExternalViewFallback) {
+                                executeDownloadManagerRequest(
+                                    url = req.url,
+                                    safeFileName = req.fileName,
+                                    safeUserAgent = req.userAgent,
+                                    safeMimeType = req.mimeType
+                                )
+                            } else {
+                                false
+                            }
+                            if (!enqueued) {
+                                try {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(req.url))
+                                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                                    )
+                                } catch (_: Exception) {
+                                    antigravityViewModel.recordWebViewBridgeEvent("No browser available to download file.")
+                                }
+                            }
+                        }
+                    ) {
+                        Text("Download")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDownloadConfirm = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
     }
 
     DisposableEffect(Unit) {
-        RetainedWebViewManager.onWebPermissionRequestHandler = { request ->
+        val permissionHandler: (PermissionRequest) -> Unit = { request ->
             val (allowedResources, _) = resolveAllowedWebResourcesAndPermissions(request.resources)
             val originUrl = request.origin?.toString().orEmpty()
             if (allowedResources.isEmpty() || !RetainedWebViewManager.isSecureMediaOrigin(originUrl)) {
@@ -904,7 +1107,7 @@ fun AntigravityPulseApp(
             }
         }
 
-        RetainedWebViewManager.onWebPermissionRequestCanceled = { canceledRequest ->
+        val permissionCanceledHandler: (PermissionRequest) -> Unit = { canceledRequest ->
             if (pendingWebPermissionRequest === canceledRequest) {
                 pendingWebPermissionRequest = null
             }
@@ -913,72 +1116,56 @@ fun AntigravityPulseApp(
             }
         }
 
-        RetainedWebViewManager.onWebDownloadRequested = { url, userAgent, contentDisposition, mimeType ->
+        val downloadHandler: (String, String, String, String) -> Unit = { url, userAgent, contentDisposition, mimeType ->
             if (RetainedWebViewManager.isSafeHttpUrl(url)) {
                 val safeFileName = sanitizeDownloadFileName(
                     URLUtil.guessFileName(url, contentDisposition, mimeType)
                 )
                 val safeUserAgent = userAgent.replace(Regex("[\\r\\n]"), "").trim().take(512)
                 val safeMimeType = mimeType.replace(Regex("[\\r\\n;]"), "").trim().take(128)
-                val allowCookieAttach = RetainedWebViewManager.isTrustedCookieDownloadUrl(
-                    downloadUrl = url,
-                    activeRemoteEndpoint = latestActiveEndpoint
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    try {
-                        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-                        val dmReq = DownloadManager.Request(Uri.parse(url)).apply {
-                            if (safeMimeType.isNotBlank()) setMimeType(safeMimeType)
-                            // Strictly scope session cookies to verified HTTPS first-party workspaces
-                            // or the user's own configured remote host to prevent cookie exfiltration.
-                            if (allowCookieAttach) {
-                                val cookies = try {
-                                    CookieManager.getInstance().getCookie(url)
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                val safeCookies = cookies?.replace(Regex("[\\r\\n]"), "")?.trim()
-                                if (!safeCookies.isNullOrBlank()) {
-                                    addRequestHeader("Cookie", safeCookies)
-                                }
-                            }
-                            if (safeUserAgent.isNotBlank()) {
-                                addRequestHeader("User-Agent", safeUserAgent)
-                            }
-                            setTitle(safeFileName)
-                            setDescription("Downloading via Antigravity Pulse")
-                            setNotificationVisibility(
-                                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                            )
-                            setDestinationInExternalPublicDir(
-                                Environment.DIRECTORY_DOWNLOADS,
-                                safeFileName
-                            )
-                        }
-                        dm?.enqueue(dmReq)
-                        antigravityViewModel.recordWebViewBridgeEvent("Downloading $safeFileName to Downloads...")
-                    } catch (_: Exception) {
-                        try {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                    .addCategory(Intent.CATEGORY_BROWSABLE)
-                            )
-                        } catch (_: Exception) {
-                            antigravityViewModel.recordWebViewBridgeEvent("Unable to start download.")
-                        }
+                val isApkDownload = safeFileName.endsWith(".apk", ignoreCase = true) ||
+                    safeMimeType.equals("application/vnd.android.package-archive", ignoreCase = true)
+
+                if (isApkDownload) {
+                    // Always confirm .apk downloads explicitly before enqueuing or opening externally
+                    pendingDownloadConfirm = PendingExternalDownloadConfirm(
+                        url = url,
+                        fileName = safeFileName,
+                        userAgent = safeUserAgent,
+                        mimeType = safeMimeType,
+                        useExternalViewFallback = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val enqueued = executeDownloadManagerRequest(
+                        url = url,
+                        safeFileName = safeFileName,
+                        safeUserAgent = safeUserAgent,
+                        safeMimeType = safeMimeType
+                    )
+                    if (!enqueued) {
+                        pendingDownloadConfirm = PendingExternalDownloadConfirm(
+                            url = url,
+                            fileName = safeFileName,
+                            userAgent = safeUserAgent,
+                            mimeType = safeMimeType,
+                            useExternalViewFallback = true
+                        )
                     }
                 } else {
-                    try {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                .addCategory(Intent.CATEGORY_BROWSABLE)
-                        )
-                    } catch (_: Exception) {
-                        antigravityViewModel.recordWebViewBridgeEvent("No browser available to download file.")
-                    }
+                    pendingDownloadConfirm = PendingExternalDownloadConfirm(
+                        url = url,
+                        fileName = safeFileName,
+                        userAgent = safeUserAgent,
+                        mimeType = safeMimeType,
+                        useExternalViewFallback = true
+                    )
                 }
             }
         }
+
+        RetainedWebViewManager.onWebPermissionRequestHandler = permissionHandler
+        RetainedWebViewManager.onWebPermissionRequestCanceled = permissionCanceledHandler
+        RetainedWebViewManager.onWebDownloadRequested = downloadHandler
 
         onDispose {
             pendingWebPermissionRequest?.let { stale ->
@@ -995,9 +1182,15 @@ fun AntigravityPulseApp(
                 }
             }
             pendingOriginMediaConfirmRequest = null
-            RetainedWebViewManager.onWebPermissionRequestHandler = null
-            RetainedWebViewManager.onWebPermissionRequestCanceled = null
-            RetainedWebViewManager.onWebDownloadRequested = null
+            if (RetainedWebViewManager.onWebPermissionRequestHandler === permissionHandler) {
+                RetainedWebViewManager.onWebPermissionRequestHandler = null
+            }
+            if (RetainedWebViewManager.onWebPermissionRequestCanceled === permissionCanceledHandler) {
+                RetainedWebViewManager.onWebPermissionRequestCanceled = null
+            }
+            if (RetainedWebViewManager.onWebDownloadRequested === downloadHandler) {
+                RetainedWebViewManager.onWebDownloadRequested = null
+            }
         }
     }
 
@@ -1058,7 +1251,7 @@ fun AntigravityPulseApp(
                     val latestRelease = result.release
                     if (UpdateChecker.isNewer(latestRelease.tagName, BuildConfig.VERSION_NAME)) {
                         if (!PulseNotificationManager.isAppInForeground) {
-                            PulseNotificationManager.showAppActivityNotification(
+                            PulseNotificationManager.showUpdateNotification(
                                 context = context,
                                 title = "Update Available",
                                 body = "Antigravity Pulse v${latestRelease.versionName} is ready to install. Tap to review the release."
@@ -1082,7 +1275,7 @@ fun AntigravityPulseApp(
         appearance.isApprovalNotificationsEnabled,
         appearance.isNotifyOnlyInBackground
     ) {
-        RetainedWebViewManager.onWebNotificationReceived = { title, body, tag ->
+        val notificationHandler: (String, String, String) -> Unit = { title, body, tag ->
             if (appearance.isApprovalNotificationsEnabled) {
                 PulseNotificationManager.showAgentNotification(
                     context = context,
@@ -1093,8 +1286,11 @@ fun AntigravityPulseApp(
                 )
             }
         }
+        RetainedWebViewManager.onWebNotificationReceived = notificationHandler
         onDispose {
-            RetainedWebViewManager.onWebNotificationReceived = null
+            if (RetainedWebViewManager.onWebNotificationReceived === notificationHandler) {
+                RetainedWebViewManager.onWebNotificationReceived = null
+            }
         }
     }
 
@@ -1223,6 +1419,7 @@ fun AntigravityPulseApp(
             newUid != null && persistedUid.isNotBlank() && persistedUid != newUid -> {
                 // Account switch detected (same session or after cold restart)
                 performFullLocalSessionWipe(clearSavedUid = false)
+                clearFirestoreLocalCache(context)
                 onUpdateAppearance { it.copy(lastSignedInUid = newUid) }
             }
             newUid != null && persistedUid.isBlank() -> {
@@ -1292,33 +1489,58 @@ fun AntigravityPulseApp(
         onNavigateToWebBridge = { selectedTabIndex = PulseTab.WEB_BRIDGE.ordinal }
     )
 
-    fun connectAndOpenRemoteHost(hostName: String, url: String, token: String) {
+    fun connectAndOpenRemoteHost(
+        hostName: String,
+        url: String,
+        token: String,
+        keepAlivePinned: Boolean = true
+    ) {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) return
         val cleanName = hostName.trim().ifBlank { "Antigravity Remote" }
-        if (RetainedWebViewManager.isSafeHttpUrl(cleanUrl)) {
-            onUpdateAppearance { it.copy(lastActiveRemoteUrl = cleanUrl) }
+        val decryptedToken = TokenCryptoHelper.decrypt(token).trim()
+        val safeBaseUrl = RetainedWebViewManager.stripSensitiveUrlCredentials(cleanUrl)
+        val effectiveBaseUrl = if (RetainedWebViewManager.isSafeHttpUrl(safeBaseUrl)) safeBaseUrl else cleanUrl
+        if (RetainedWebViewManager.isSafeHttpUrl(safeBaseUrl)) {
+            // Never persist #token= or query secrets in lastActiveRemoteUrl
+            onUpdateAppearance { it.copy(lastActiveRemoteUrl = safeBaseUrl) }
         }
         antigravityViewModel.addOrUpdateServerProfile(
             existingId = null,
             name = cleanName,
-            endpointUrl = cleanUrl,
+            endpointUrl = effectiveBaseUrl,
             connectionMode = "HYBRID_BRIDGE",
-            authToken = token.trim(),
-            keepAlivePinned = true
+            authToken = decryptedToken,
+            keepAlivePinned = keepAlivePinned
         )
-        RetainedWebViewManager.reloadOrForceLoadUrl(cleanUrl, telemetry.domLagBoosterEnabled)
+        val bridgeNavigationUrl = buildBridgeNavigationUrl(effectiveBaseUrl, decryptedToken)
+        RetainedWebViewManager.reloadOrForceLoadUrl(bridgeNavigationUrl, telemetry.domLagBoosterEnabled)
         selectedTabIndex = PulseTab.WEB_BRIDGE.ordinal
         if (appearance.isAppEventNotificationsEnabled) {
-            val safeNotificationUrl = RetainedWebViewManager
-                .stripSensitiveUrlCredentials(cleanUrl)
-                .ifBlank { cleanName }
+            val safeNotificationUrl = safeBaseUrl.ifBlank { cleanName }
             PulseNotificationManager.showConnectionNotification(
                 context = context,
                 title = "Connected to $cleanName",
                 body = safeNotificationUrl
             )
         }
+    }
+
+    fun openSavedServerProfile(profile: ServerProfileEntity) {
+        val safeBaseUrl = RetainedWebViewManager.stripSensitiveUrlCredentials(profile.endpointUrl.trim())
+            .ifBlank { profile.endpointUrl.trim() }
+        if (RetainedWebViewManager.isSafeHttpUrl(safeBaseUrl)) {
+            onUpdateAppearance { it.copy(lastActiveRemoteUrl = safeBaseUrl) }
+        }
+        antigravityViewModel.selectServerProfile(profile)
+        val decryptedToken = TokenCryptoHelper.decrypt(profile.authToken)
+        val navUrl = if (profile.connectionMode == "HYBRID_BRIDGE" && decryptedToken.isNotBlank()) {
+            buildBridgeNavigationUrl(safeBaseUrl, decryptedToken)
+        } else {
+            safeBaseUrl
+        }
+        RetainedWebViewManager.reloadOrForceLoadUrl(navUrl, telemetry.domLagBoosterEnabled)
+        selectedTabIndex = PulseTab.WEB_BRIDGE.ordinal
     }
 
     val panelTabs = remember(context) {
@@ -1373,15 +1595,7 @@ fun AntigravityPulseApp(
                             border = border,
                             accent = accent,
                             onSelectProfile = { profile ->
-                                if (RetainedWebViewManager.isSafeHttpUrl(profile.endpointUrl)) {
-                                    onUpdateAppearance { it.copy(lastActiveRemoteUrl = profile.endpointUrl.trim()) }
-                                }
-                                antigravityViewModel.selectServerProfile(profile)
-                                RetainedWebViewManager.reloadOrForceLoadUrl(
-                                    profile.endpointUrl,
-                                    telemetry.domLagBoosterEnabled
-                                )
-                                selectedTabIndex = PulseTab.WEB_BRIDGE.ordinal
+                                openSavedServerProfile(profile)
                             },
                             onOpenServerModal = { showServerModal = true },
                             onOpenQrScanner = { showGlobalQrScanner = true },
@@ -1508,8 +1722,7 @@ fun AntigravityPulseApp(
                                 val isSlotActive = !showAppearanceSheet && currentPulseTab == tab
                                 key(tab) {
                                     KeepAliveWorkspaceSlot(
-                                        isActive = isSlotActive,
-                                        smoothAnimationsEnabled = smoothAnimations
+                                        isActive = isSlotActive
                                     ) {
                                         when (tab) {
                                             PulseTab.WEB_BRIDGE -> RetainedWebViewBridgeScreen(
@@ -1522,7 +1735,8 @@ fun AntigravityPulseApp(
                                                     connectAndOpenRemoteHost(
                                                         hostName = activeProfile?.name ?: "Antigravity Remote",
                                                         url = cleanUrl,
-                                                        token = activeProfile?.authToken.orEmpty()
+                                                        token = activeProfile?.authToken.orEmpty(),
+                                                        keepAlivePinned = activeProfile?.keepAlivePinned ?: true
                                                     )
                                                 },
                                                 onOpenHostSwitcher = { showServerModal = true },
@@ -1741,7 +1955,7 @@ fun AntigravityPulseApp(
     }
 
     // Modal: Remote Host Switcher & URL Connection Editor (with Built-In QR Scanner)
-    if (showServerModal) {
+    if (!isLocked && showServerModal) {
         var hostName by remember { mutableStateOf("") }
         var hostUrl by remember { mutableStateOf(telemetry.activeEndpoint.ifBlank { "https://" }) }
         var hostToken by remember { mutableStateOf("") }
@@ -1798,18 +2012,10 @@ fun AntigravityPulseApp(
                                     else elevated
                                 )
                                 .clickable {
-                                    if (RetainedWebViewManager.isSafeHttpUrl(profile.endpointUrl)) {
-                                        onUpdateAppearance { it.copy(lastActiveRemoteUrl = profile.endpointUrl.trim()) }
-                                    }
-                                    antigravityViewModel.selectServerProfile(profile)
-                                    RetainedWebViewManager.reloadOrForceLoadUrl(
-                                        profile.endpointUrl,
-                                        telemetry.domLagBoosterEnabled
-                                    )
-                                    selectedTabIndex = PulseTab.WEB_BRIDGE.ordinal
+                                    openSavedServerProfile(profile)
                                     showServerModal = false
                                 }
-                                .padding(10.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1832,6 +2038,19 @@ fun AntigravityPulseApp(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = activeTheme.successColor
                             )
+                            IconButton(
+                                onClick = { antigravityViewModel.deleteServerProfile(profile.id) },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("delete_saved_host_${profile.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Delete ${profile.name}",
+                                    tint = secondaryFg,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
 
@@ -1860,6 +2079,11 @@ fun AntigravityPulseApp(
                         onValueChange = { hostToken = it },
                         label = { Text("Pairing / Auth Token (Optional)") },
                         singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(
@@ -1883,7 +2107,8 @@ fun AntigravityPulseApp(
                             connectAndOpenRemoteHost(
                                 hostName = hostName.ifBlank { "Antigravity Remote" },
                                 url = hostUrl,
-                                token = hostToken
+                                token = hostToken,
+                                keepAlivePinned = keepAlive
                             )
                         }
                         showServerModal = false
@@ -1917,7 +2142,7 @@ fun AntigravityPulseApp(
     }
 
     // Global QR Scanner triggered from Movable Side Panel or Top Bar
-    if (showGlobalQrScanner) {
+    if (!isLocked && showGlobalQrScanner) {
         QrPairingScannerDialog(
             onPairingScanned = { payload ->
                 val isT3Domain = RetainedWebViewManager.isHostMatchingDomain(
@@ -1955,7 +2180,7 @@ fun AntigravityPulseApp(
     }
 
     // Dedicated T3 Code QR Pairing Scanner (preserves #token=... handshake fragments)
-    if (showT3QrScanner) {
+    if (!isLocked && showT3QrScanner) {
         QrPairingScannerDialog(
             dialogTitle = "Scan T3 Code Pairing QR",
             dialogSubtitle = "Connect T3 Code environment or app.t3.codes link",
@@ -2003,7 +2228,9 @@ private fun WorkspaceKeepAliveServiceObserver(enabled: Boolean) {
     val pinnedRamCount by WorkspaceMemoryKeepAliveCoordinator.pinnedCount.collectAsStateWithLifecycle()
     LaunchedEffect(enabled, pinnedRamCount) {
         if (enabled && pinnedRamCount > 0) {
-            if (!WorkspaceKeepAliveService.userPausedKeepAlive) {
+            if (!WorkspaceKeepAliveService.userPausedKeepAlive &&
+                !WorkspaceKeepAliveService.fgsTimeoutExhausted
+            ) {
                 WorkspaceKeepAliveService.startOrUpdate(context)
             }
         } else {
@@ -2186,52 +2413,69 @@ private fun FullscreenMovableControlPanelHost(
     onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
-    val activeAiStudioSection by AiStudioPinnedWebViewManager.activeSectionState.collectAsStateWithLifecycle()
-    val t3DesktopMode by T3CodePinnedWebViewManager.isDesktopModeState.collectAsStateWithLifecycle()
-    val t3Environments by T3CodePinnedWebViewManager.savedEnvironments.collectAsStateWithLifecycle()
-    val t3ActiveEnvId by T3CodePinnedWebViewManager.activeEnvironmentId.collectAsStateWithLifecycle()
-    val githubSession = remember { DevWebWorkspaceRegistry.session(DevWebWorkspace.GITHUB) }
-    val vercelSession = remember { DevWebWorkspaceRegistry.session(DevWebWorkspace.VERCEL) }
-    val supabaseSession = remember { DevWebWorkspaceRegistry.session(DevWebWorkspace.SUPABASE) }
-    val geminiSession = remember { DevWebWorkspaceRegistry.session(DevWebWorkspace.GEMINI) }
-    val githubActiveShortcut by githubSession.activeShortcutId.collectAsStateWithLifecycle()
-    val vercelActiveShortcut by vercelSession.activeShortcutId.collectAsStateWithLifecycle()
-    val supabaseActiveShortcut by supabaseSession.activeShortcutId.collectAsStateWithLifecycle()
-    val geminiActiveShortcut by geminiSession.activeShortcutId.collectAsStateWithLifecycle()
-    val githubDesktopMode by githubSession.isDesktopModeState.collectAsStateWithLifecycle()
-    val vercelDesktopMode by vercelSession.isDesktopModeState.collectAsStateWithLifecycle()
-    val supabaseDesktopMode by supabaseSession.isDesktopModeState.collectAsStateWithLifecycle()
-    val geminiDesktopMode by geminiSession.isDesktopModeState.collectAsStateWithLifecycle()
-    val browserTabs by PulseBrowserManager.tabs.collectAsStateWithLifecycle()
-    val browserActiveTabId by PulseBrowserManager.activeTabId.collectAsStateWithLifecycle()
-    val isBrowserBarVisible by PulseBrowserManager.isAddressBarVisible.collectAsStateWithLifecycle()
-    val activeBrowserTab = browserTabs.firstOrNull { it.id == browserActiveTabId } ?: browserTabs.first()
-    val pinnedRamCount by WorkspaceMemoryKeepAliveCoordinator.pinnedCount.collectAsStateWithLifecycle()
-
     val safeIndex = selectedTabIndex.coerceIn(0, PulseTab.entries.lastIndex)
     val activeTab = PulseTab.entries[safeIndex]
     val isOnT3Code = activeTab == PulseTab.T3_CODE
     val isOnAiStudio = activeTab == PulseTab.AI_STUDIO
     val isOnBrowser = activeTab == PulseTab.BROWSER
     val activeDevWorkspace = activeTab.devWorkspace
-    val activeDevSession = activeDevWorkspace?.let { DevWebWorkspaceRegistry.session(it) }
-    val activeT3EnvironmentLabel = t3Environments
-        .firstOrNull { it.id == t3ActiveEnvId }?.label
-        ?: T3CodePinnedWebViewManager.CLOUD_ENVIRONMENT.label
-    val activeDevShortcutId = when (activeDevWorkspace) {
-        DevWebWorkspace.GITHUB -> githubActiveShortcut
-        DevWebWorkspace.VERCEL -> vercelActiveShortcut
-        DevWebWorkspace.SUPABASE -> supabaseActiveShortcut
-        DevWebWorkspace.GEMINI -> geminiActiveShortcut
-        null -> ""
+    val activeDevSession = remember(activeDevWorkspace) {
+        activeDevWorkspace?.let { DevWebWorkspaceRegistry.session(it) }
     }
+
+    // Scope StateFlow subscriptions strictly to the currently active workspace tab
+    val activeAiStudioSection = if (isOnAiStudio) {
+        AiStudioPinnedWebViewManager.activeSectionState.collectAsStateWithLifecycle().value
+    } else {
+        AiStudioPinnedWebViewManager.activeSectionState.value
+    }
+    val t3DesktopMode = if (isOnT3Code) {
+        T3CodePinnedWebViewManager.isDesktopModeState.collectAsStateWithLifecycle().value
+    } else {
+        false
+    }
+    val activeT3EnvironmentLabel = if (isOnT3Code) {
+        val t3Environments by T3CodePinnedWebViewManager.savedEnvironments.collectAsStateWithLifecycle()
+        val t3ActiveEnvId by T3CodePinnedWebViewManager.activeEnvironmentId.collectAsStateWithLifecycle()
+        t3Environments.firstOrNull { it.id == t3ActiveEnvId }?.label
+            ?: T3CodePinnedWebViewManager.CLOUD_ENVIRONMENT.label
+    } else {
+        T3CodePinnedWebViewManager.CLOUD_ENVIRONMENT.label
+    }
+    val activeDevShortcutId = if (activeDevSession != null) {
+        activeDevSession.activeShortcutId.collectAsStateWithLifecycle().value
+    } else {
+        ""
+    }
+    val activeDevDesktopMode = if (activeDevSession != null) {
+        activeDevSession.isDesktopModeState.collectAsStateWithLifecycle().value
+    } else {
+        false
+    }
+    val browserTabCount: Int
+    val isBrowserBarVisible: Boolean
+    val activeBrowserUrl: String
+    val browserDesktopMode: Boolean
+    if (isOnBrowser) {
+        val browserTabs by PulseBrowserManager.tabs.collectAsStateWithLifecycle()
+        val browserActiveTabId by PulseBrowserManager.activeTabId.collectAsStateWithLifecycle()
+        isBrowserBarVisible = PulseBrowserManager.isAddressBarVisible.collectAsStateWithLifecycle().value
+        val activeBrowserTab = browserTabs.firstOrNull { it.id == browserActiveTabId } ?: browserTabs.first()
+        browserTabCount = browserTabs.size
+        activeBrowserUrl = activeBrowserTab.url
+        browserDesktopMode = activeBrowserTab.isDesktopMode
+    } else {
+        browserTabCount = 0
+        isBrowserBarVisible = false
+        activeBrowserUrl = ""
+        browserDesktopMode = false
+    }
+    val pinnedRamCount by WorkspaceMemoryKeepAliveCoordinator.pinnedCount.collectAsStateWithLifecycle()
+
     val activeDesktopMode = when {
         isOnT3Code -> t3DesktopMode
-        isOnBrowser -> activeBrowserTab.isDesktopMode
-        activeDevWorkspace == DevWebWorkspace.GITHUB -> githubDesktopMode
-        activeDevWorkspace == DevWebWorkspace.VERCEL -> vercelDesktopMode
-        activeDevWorkspace == DevWebWorkspace.SUPABASE -> supabaseDesktopMode
-        activeDevWorkspace == DevWebWorkspace.GEMINI -> geminiDesktopMode
+        isOnBrowser -> browserDesktopMode
+        activeDevSession != null -> activeDevDesktopMode
         else -> false
     }
 
@@ -2250,7 +2494,7 @@ private fun FullscreenMovableControlPanelHost(
         activeT3EnvironmentLabel = activeT3EnvironmentLabel,
         isBrowserActive = isOnBrowser,
         isBrowserBarVisible = isBrowserBarVisible,
-        browserTabCount = browserTabs.size,
+        browserTabCount = browserTabCount,
         isDesktopModeEnabled = activeDesktopMode,
         domLagBoosterEnabled = domLagBoosterEnabled,
         pinnedRamCount = pinnedRamCount,
@@ -2358,7 +2602,7 @@ private fun FullscreenMovableControlPanelHost(
         onToggleBrowserBar = { PulseBrowserManager.toggleAddressBar() },
         onOpenBrowserExternal = {
             try {
-                val url = activeBrowserTab.url
+                val url = activeBrowserUrl
                 if (RetainedWebViewManager.isSafeHttpUrl(url)) {
                     context.startActivity(
                         Intent(Intent.ACTION_VIEW, Uri.parse(url))
@@ -2488,11 +2732,8 @@ internal fun StatusFeedbackBanner(
 @Composable
 private fun KeepAliveWorkspaceSlot(
     isActive: Boolean,
-    smoothAnimationsEnabled: Boolean,
     content: @Composable () -> Unit
 ) {
-    @Suppress("UNUSED_VARIABLE")
-    val unusedAnimationsFlag = smoothAnimationsEnabled
     Box(
         modifier = Modifier
             .fillMaxSize()

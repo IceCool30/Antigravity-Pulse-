@@ -28,6 +28,7 @@ import com.example.notifications.PulseNotificationManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 
 enum class AiStudioWebSection(val label: String, val url: String) {
     NEW_CHAT("Prompts", "https://aistudio.google.com/prompts/new_chat"),
@@ -70,6 +71,22 @@ object AiStudioPinnedWebViewManager {
     private var savedStateBackup: WebViewStateBackup? = null
     private var pendingRestoreScroll: Pair<Int, Int>? = null
     private var pinnedSinceElapsedMs: Long = 0L
+    private var lastAccessedElapsedMs: Long = 0L
+    private var bridgeNonce: String = WebViewSecurityPolicy.createScopedBridgeNonce()
+
+    @Volatile
+    private var pageEventCallback: ((String) -> Unit)? = null
+
+    fun lastAccessedElapsedMs(): Long = lastAccessedElapsedMs
+
+    fun isVisibleInForeground(): Boolean = pinnedAiStudioWebView?.visibility == View.VISIBLE
+
+    fun clearCachedSnapshot() {
+        val prev = _continuityState.value
+        if (prev.cachedSnapshot != null) {
+            _continuityState.value = prev.copy(cachedSnapshot = null)
+        }
+    }
 
     private fun captureLatestSnapshotIfHealthy(view: WebView? = pinnedAiStudioWebView) {
         val target = view ?: return
@@ -227,7 +244,6 @@ object AiStudioPinnedWebViewManager {
 
     fun dispatchKeepAliveHeartbeat() {
         WebViewOfflineCacheHelper.dispatchKeepAliveHeartbeat(pinnedAiStudioWebView)
-        flushCookies()
     }
 
     fun saveStateBackup() {
@@ -238,6 +254,7 @@ object AiStudioPinnedWebViewManager {
     }
 
     fun detachActivityContext() {
+        pageEventCallback = null
         WebViewOfflineCacheHelper.detachActivityContext(pinnedAiStudioWebView)
     }
 
@@ -245,7 +262,9 @@ object AiStudioPinnedWebViewManager {
         val oldView = pinnedAiStudioWebView ?: return
         saveStateBackup()
         pinnedAiStudioWebView = null
+        pageEventCallback = null
         pinnedSinceElapsedMs = 0L
+        lastAccessedElapsedMs = 0L
         currentLoadedUrl = ""
         WebViewOfflineCacheHelper.runOnMainThread {
             try {
@@ -315,11 +334,11 @@ object AiStudioPinnedWebViewManager {
     private fun injectAiStudioNotificationShim(webView: WebView?, pageUrl: String? = null) {
         val target = webView ?: return
         val candidateUrl = pageUrl ?: try { target.url.orEmpty() } catch (_: Exception) { "" }
-        // Only inject the authenticated notification bridge nonce into verified HTTPS aistudio.google.com pages
+        // Only inject the per-WebView authenticated notification bridge nonce into verified HTTPS aistudio.google.com pages
         if (!RetainedWebViewManager.isHostMatchingDomain(candidateUrl, "aistudio.google.com", requireHttps = true)) {
             return
         }
-        val prefix = PulseNotificationManager.buildAuthenticatedConsolePrefix()
+        val quotedPrefix = JSONObject.quote(WebViewSecurityPolicy.buildScopedConsolePrefix(bridgeNonce))
         val js = """
             (function() {
               try {
@@ -334,7 +353,7 @@ object AiStudioPinnedWebViewManager {
                       body: String(opts.body || '').slice(0, 360),
                       tag: String(opts.tag || 'ai_studio_web').slice(0, 64)
                     };
-                    nativeConsoleInfo('$prefix' + JSON.stringify(payload));
+                    nativeConsoleInfo($quotedPrefix + JSON.stringify(payload));
                   } catch (e) {}
                 }
                 function StudioNotification(title, options) {
@@ -380,16 +399,32 @@ object AiStudioPinnedWebViewManager {
     }
 
     fun clearSensitiveBrowsingData(context: Context? = null) {
+        _continuityState.value = WebViewContinuityState()
+        _canGoBackState.value = false
         val oldView = pinnedAiStudioWebView
         pinnedAiStudioWebView = null
+        pageEventCallback = null
+        bridgeNonce = WebViewSecurityPolicy.createScopedBridgeNonce()
+        currentLoadedUrl = ""
+        lastGoodUrl = AiStudioWebSection.NEW_CHAT.url
+        mainFrameFailedInCurrentLoad = false
+        savedStateBackup = null
+        pendingRestoreScroll = null
+        pinnedSinceElapsedMs = 0L
+        lastAccessedElapsedMs = 0L
+        WebViewOfflineCacheHelper.runOnMainThread {
+            try {
+                oldView?.stopLoading()
+                oldView?.loadUrl("about:blank")
+                oldView?.clearCache(true)
+                oldView?.clearHistory()
+                oldView?.clearFormData()
+                (oldView?.parent as? ViewGroup)?.removeView(oldView)
+                oldView?.destroy()
+            } catch (_: Exception) {
+            }
+        }
         try {
-            oldView?.stopLoading()
-            oldView?.loadUrl("about:blank")
-            oldView?.clearCache(true)
-            oldView?.clearHistory()
-            oldView?.clearFormData()
-            (oldView?.parent as? ViewGroup)?.removeView(oldView)
-            oldView?.destroy()
             val cookieManager = CookieManager.getInstance()
             cookieManager.removeSessionCookies(null)
             cookieManager.removeAllCookies(null)
@@ -400,17 +435,6 @@ object AiStudioPinnedWebViewManager {
             }
         } catch (_: Exception) {
         }
-        _continuityState.value.cachedSnapshot?.let { bmp ->
-            if (!bmp.isRecycled) bmp.recycle()
-        }
-        currentLoadedUrl = ""
-        lastGoodUrl = AiStudioWebSection.NEW_CHAT.url
-        mainFrameFailedInCurrentLoad = false
-        savedStateBackup = null
-        pendingRestoreScroll = null
-        pinnedSinceElapsedMs = 0L
-        _continuityState.value = WebViewContinuityState()
-        _canGoBackState.value = false
         _rendererGeneration.value = _rendererGeneration.value + 1
         WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
     }
@@ -423,9 +447,12 @@ object AiStudioPinnedWebViewManager {
         onPageEvent: (String) -> Unit
     ): WebView {
         domLagBoosterActive = domLagBooster
+        pageEventCallback = onPageEvent
+        lastAccessedElapsedMs = android.os.SystemClock.elapsedRealtime()
         val webView = pinnedAiStudioWebView?.also {
             WebViewOfflineCacheHelper.attachActivityContext(it, context)
         } ?: WebViewOfflineCacheHelper.createDisplayAwareWebView(context).apply {
+            bridgeNonce = WebViewSecurityPolicy.createScopedBridgeNonce()
             try {
                 WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
             } catch (_: Exception) {
@@ -523,8 +550,14 @@ object AiStudioPinnedWebViewManager {
                     val raw = consoleMessage?.message()
                     if (raw != null && raw.startsWith(PulseNotificationManager.WEB_NOTIFY_CONSOLE_PREFIX)) {
                         val activePageUrl = try { pinnedAiStudioWebView?.url.orEmpty() } catch (_: Exception) { "" }
-                        if (RetainedWebViewManager.isHostMatchingDomain(activePageUrl, "aistudio.google.com", requireHttps = true)) {
-                            val parsed = PulseNotificationManager.parseAuthenticatedWebNotificationPayload(raw)
+                        val sourceMatchesTopLevel = WebViewSecurityPolicy.isSameOriginSource(
+                            consoleMessage.sourceId(),
+                            activePageUrl
+                        )
+                        if (sourceMatchesTopLevel &&
+                            RetainedWebViewManager.isHostMatchingDomain(activePageUrl, "aistudio.google.com", requireHttps = true)
+                        ) {
+                            val parsed = WebViewSecurityPolicy.parseScopedWebNotificationPayload(raw, bridgeNonce)
                             if (parsed != null) {
                                 RetainedWebViewManager.onWebNotificationReceived?.invoke(
                                     parsed.title,
@@ -576,7 +609,6 @@ object AiStudioPinnedWebViewManager {
                         lastGoodUrl = url
                         if (RetainedWebViewManager.isHostMatchingDomain(url, "aistudio.google.com", requireHttps = true)) {
                             updateSectionFromUrl(url)
-                            injectAiStudioNotificationShim(view, url)
                         }
                     }
                 }
@@ -626,7 +658,7 @@ object AiStudioPinnedWebViewManager {
                     error: SslError?
                 ) {
                     handler?.cancel()
-                    onPageEvent("Blocked untrusted SSL certificate in AI Studio Web workspace.")
+                    pageEventCallback?.invoke("Blocked untrusted SSL certificate in AI Studio Web workspace.")
                 }
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -636,7 +668,9 @@ object AiStudioPinnedWebViewManager {
                         url.startsWith("about:", ignoreCase = true)
                     if (!isErrorPage) {
                         RetainedWebViewManager.injectMobileLayoutFix(view)
-                        applyLagBooster(domLagBoosterActive)
+                        if (RetainedWebViewManager.isHostMatchingDomain(url.orEmpty(), "aistudio.google.com", requireHttps = true)) {
+                            injectAiStudioNotificationShim(view, url)
+                        }
                     }
                 }
 
@@ -667,6 +701,7 @@ object AiStudioPinnedWebViewManager {
                             pendingRestoreScroll = null
                             WebViewOfflineCacheHelper.restoreScrollOffset(view, sx, sy)
                         }
+                        captureLatestSnapshotIfHealthy(view)
                     }
                     if (!isErrorPage) {
                         RetainedWebViewManager.injectMobileLayoutFix(view)
@@ -693,7 +728,7 @@ object AiStudioPinnedWebViewManager {
                     }
                     _rendererGeneration.value = _rendererGeneration.value + 1
                     WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
-                    onPageEvent("AI Studio renderer recovered at your last page.")
+                    pageEventCallback?.invoke("AI Studio renderer recovered at your last page.")
                     return true
                 }
             }

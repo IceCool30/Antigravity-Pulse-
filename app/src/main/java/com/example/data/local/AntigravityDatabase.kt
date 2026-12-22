@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.BuildConfig
 
 @Database(
     entities = [ServerProfileEntity::class],
@@ -18,6 +19,27 @@ abstract class AntigravityDatabase : RoomDatabase() {
     companion object {
         @Volatile
         private var INSTANCE: AntigravityDatabase? = null
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `server_profiles` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `endpointUrl` TEXT NOT NULL,
+                        `connectionMode` TEXT NOT NULL,
+                        `authToken` TEXT NOT NULL,
+                        `keepAlivePinned` INTEGER NOT NULL,
+                        `lastLatencyMs` INTEGER NOT NULL,
+                        `isSelected` INTEGER NOT NULL,
+                        `updatedAtEpoch` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -57,8 +79,13 @@ abstract class AntigravityDatabase : RoomDatabase() {
                     AntigravityDatabase::class.java,
                     "antigravity_pulse.db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .apply {
+                        // Never silently wipe user saved hosts in release builds
+                        if (BuildConfig.DEBUG) {
+                            fallbackToDestructiveMigration(dropAllTables = true)
+                        }
+                    }
                     .build()
                     .also { INSTANCE = it }
             }

@@ -48,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -369,18 +370,19 @@ fun PulseBrowserScreen(
             }
         }
 
-        if (activeTab.url.isNotBlank() && activeTab.loadProgress in 1..99) {
-            LinearProgressIndicator(
-                progress = { activeTab.loadProgress / 100f },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp),
-                color = accent,
-                trackColor = Color.Transparent
-            )
-        }
+        BrowserLoadProgressBar(
+            activeTabId = activeTab.id,
+            accent = accent
+        )
 
         // Main Content: Persistent Window-Attached Multi-Tab WebView Stack + Speed Dial overlay
+        val mountedTabKeys by remember(tabs) {
+            derivedStateOf {
+                tabs.mapNotNull { tab ->
+                    if (tab.url.isNotBlank()) tab.id to tab.rendererGeneration else null
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -388,40 +390,15 @@ fun PulseBrowserScreen(
                 .background(bg)
                 .testTag("browser_viewport_container")
         ) {
-            // Keep every navigated browser tab permanently attached to the window so switching
-            // between tabs never detaches, throttles, or reloads any background tab.
-            tabs.filter { it.url.isNotBlank() }.forEach { tab ->
-                val isTabActive = tab.id == activeTab.id
-                val shouldBeVisible = isTabActive && isWorkspaceActive
-                val tabLayerModifier = if (shouldBeVisible) {
-                    Modifier.graphicsLayer { clip = true }
-                } else {
-                    Modifier
-                        .drawWithContent {}
-                        .clearAndSetSemantics {}
-                }
-                key(tab.id, tab.rendererGeneration) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .zIndex(if (isTabActive) 1f else 0f)
-                            .then(tabLayerModifier)
-                    ) {
-                        PinnedWebViewHost(
-                            isWorkspaceActive = shouldBeVisible,
-                            modifier = Modifier.fillMaxSize(),
-                            webViewProvider = { ctx ->
-                                PulseBrowserManager.obtainWebViewForTab(
-                                    context = ctx,
-                                    tabId = tab.id,
-                                    domLagBooster = domLagBoosterEnabled,
-                                    onPageEvent = onStatusEvent
-                                )
-                            }
-                        )
-                    }
-                }
-            }
+            // Scoped tab host layer keyed only on (tabId, rendererGeneration) so 1% loadProgress
+            // emissions never recompose background PinnedWebViewHost instances.
+            BrowserMountedTabsLayer(
+                mountedTabKeys = mountedTabKeys,
+                activeTabId = activeTab.id,
+                isWorkspaceActive = isWorkspaceActive,
+                domLagBoosterEnabled = domLagBoosterEnabled,
+                onStatusEvent = onStatusEvent
+            )
 
             if (activeTab.url.isBlank()) {
                 Box(
@@ -457,6 +434,67 @@ fun PulseBrowserScreen(
                         onDismissRestoredBanner = { PulseBrowserManager.dismissActiveRestoredBanner() }
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowserLoadProgressBar(
+    activeTabId: String,
+    accent: Color
+) {
+    val tabs by PulseBrowserManager.tabs.collectAsStateWithLifecycle()
+    val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: return
+    if (activeTab.url.isNotBlank() && activeTab.loadProgress in 1..99) {
+        LinearProgressIndicator(
+            progress = { activeTab.loadProgress / 100f },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp),
+            color = accent,
+            trackColor = Color.Transparent
+        )
+    }
+}
+
+@Composable
+private fun BrowserMountedTabsLayer(
+    mountedTabKeys: List<Pair<String, Int>>,
+    activeTabId: String,
+    isWorkspaceActive: Boolean,
+    domLagBoosterEnabled: Boolean,
+    onStatusEvent: (String) -> Unit
+) {
+    mountedTabKeys.forEach { (tabId, rendererGeneration) ->
+        val isTabActive = tabId == activeTabId
+        val shouldBeVisible = isTabActive && isWorkspaceActive
+        val tabLayerModifier = if (shouldBeVisible) {
+            Modifier.graphicsLayer { clip = true }
+        } else {
+            Modifier
+                .drawWithContent {}
+                .clearAndSetSemantics {}
+        }
+        key(tabId, rendererGeneration) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(if (isTabActive) 1f else 0f)
+                    .then(tabLayerModifier)
+            ) {
+                PinnedWebViewHost(
+                    isWorkspaceActive = shouldBeVisible,
+                    modifier = Modifier.fillMaxSize(),
+                    webViewProvider = { ctx ->
+                        PulseBrowserManager.obtainWebViewForTab(
+                            context = ctx,
+                            tabId = tabId,
+                            domLagBooster = domLagBoosterEnabled,
+                            onPageEvent = onStatusEvent
+                        )
+                    }
+                )
             }
         }
     }

@@ -85,6 +85,7 @@ import com.example.data.cloud.safeFirebaseAuthOrNull
 import com.example.data.cloud.signOutFromGoogle
 import com.example.data.local.AntigravityDao
 import com.example.data.local.ServerProfileEntity
+import com.example.data.remote.RetainedWebViewManager
 import com.example.notifications.PulseNotificationManager
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldOnline
@@ -94,7 +95,9 @@ import com.example.viewmodel.AuthenticatedCloudSyncViewModel
 import com.example.viewmodel.CloudUiState
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 
 @Composable
 fun StorageAndCloudSyncScreen(
@@ -104,7 +107,8 @@ fun StorageAndCloudSyncScreen(
     onInsertPromptIntoRemote: (String) -> Unit,
     onOpenAddHostModal: () -> Unit,
     onClearLocalData: () -> Unit = {},
-    onBeforeSignOut: () -> Unit = {}
+    onBeforeSignOut: () -> Unit = {},
+    onDeleteLocalProfile: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val appearance = LocalAppearanceSettings.current
@@ -330,27 +334,54 @@ fun StorageAndCloudSyncScreen(
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Button(
-                                    onClick = {
-                                        onConnectHostUrl(
-                                            profile.name,
-                                            profile.endpointUrl,
-                                            profile.authToken
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Button(
+                                        onClick = {
+                                            onConnectHostUrl(
+                                                profile.name,
+                                                profile.endpointUrl,
+                                                profile.authToken
+                                            )
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = accent,
+                                            contentColor = onAccent
                                         )
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = accent,
-                                        contentColor = onAccent
-                                    )
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Language,
-                                        contentDescription = "Connect",
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Open", fontWeight = FontWeight.Bold)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Language,
+                                            contentDescription = "Connect",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Open", fontWeight = FontWeight.Bold)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            val deleteHandler = onDeleteLocalProfile
+                                            if (deleteHandler != null) {
+                                                deleteHandler(profile.id)
+                                            } else {
+                                                authScope.launch(Dispatchers.IO) {
+                                                    try {
+                                                        dao.deleteServerProfile(profile.id)
+                                                    } catch (_: Exception) {
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .testTag("delete_local_host_${profile.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete ${profile.name}",
+                                            tint = errorColor,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -539,7 +570,13 @@ fun StorageAndCloudSyncScreen(
                         cloudViewModel = cloudViewModel,
                         onConnectHostUrl = onConnectHostUrl,
                         onInsertPromptIntoRemote = { promptText ->
-                            copySensitiveTextToClipboard(context, "Antigravity Prompt", promptText)
+                            // Only fall back to copying to clipboard if direct WebView injection fails;
+                            // never overwrite the user's clipboard when injection succeeds.
+                            RetainedWebViewManager.setPendingPromptInjectionResultCallback { injected ->
+                                if (!injected) {
+                                    copySensitiveTextToClipboard(context, "Antigravity Prompt", promptText)
+                                }
+                            }
                             onInsertPromptIntoRemote(promptText)
                         },
                         onSignOut = {
@@ -805,13 +842,28 @@ private fun AuthenticatedCloudSyncPanel(
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    OutlinedButton(
-                                        onClick = {
-                                            onConnectHostUrl(cp.name, cp.endpointUrl, cp.authToken)
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                                    ) {
-                                        Text("Connect", color = accent, fontWeight = FontWeight.Bold)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                onConnectHostUrl(cp.name, cp.endpointUrl, cp.authToken)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Connect", color = accent, fontWeight = FontWeight.Bold)
+                                        }
+                                        IconButton(
+                                            onClick = { cloudViewModel.deleteCloudServerProfile(cp.id) },
+                                            modifier = Modifier
+                                                .size(44.dp)
+                                                .testTag("delete_cloud_host_${cp.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.DeleteOutline,
+                                                contentDescription = "Delete ${cp.name} from Cloud",
+                                                tint = errorColor,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -921,7 +973,7 @@ private fun AuthenticatedCloudSyncPanel(
                                     title = title,
                                     promptText = body,
                                     rolePersona = "Antigravity Remote",
-                                    preferredModel = "gemini-3.8-flash"
+                                    preferredModel = "default"
                                 )
                                 newPromptTitle = ""
                                 newPromptBody = ""

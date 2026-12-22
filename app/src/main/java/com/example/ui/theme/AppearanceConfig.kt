@@ -1,6 +1,7 @@
 package com.example.ui.theme
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -119,6 +120,119 @@ object DeveloperAttribution {
     const val GITHUB_USERNAME: String = "IceCool30"
 }
 
+@Immutable
+internal data class ResolvedAppearancePalette(
+    val backgroundColor: Color,
+    val surfaceColor: Color,
+    val elevatedSurfaceColor: Color,
+    val borderColor: Color,
+    val foregroundColor: Color,
+    val secondaryTextColor: Color,
+    val rawAccentColor: Color,
+    val accentColor: Color,
+    val onAccentColor: Color,
+    val aiStudioAccentColor: Color,
+    val successColor: Color,
+    val errorColor: Color,
+    val codeKeywordColor: Color,
+    val codeStringColor: Color
+)
+
+private data class PaletteCacheKey(
+    val isLightMode: Boolean,
+    val contrastMode: AntigravityContrastMode,
+    val backgroundHex: String,
+    val foregroundHex: String,
+    val accentHex: String
+)
+
+private object AppearancePaletteCache {
+    private const val MAX_ENTRIES = 32
+    private val map = object : LinkedHashMap<PaletteCacheKey, ResolvedAppearancePalette>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<PaletteCacheKey, ResolvedAppearancePalette>?
+        ): Boolean = size > MAX_ENTRIES
+    }
+
+    fun getOrCompute(key: PaletteCacheKey): ResolvedAppearancePalette {
+        synchronized(map) {
+            map[key]?.let { return it }
+        }
+        val computed = computePalette(key)
+        synchronized(map) {
+            map[key] = computed
+        }
+        return computed
+    }
+
+    private fun computePalette(key: PaletteCacheKey): ResolvedAppearancePalette {
+        val isLight = key.isLightMode
+        val isStrong = key.contrastMode == AntigravityContrastMode.STRONG
+
+        val bg = if (isLight) {
+            Color(0xFFEFF3F8)
+        } else {
+            parseHexColor(key.backgroundHex, Color(0xFF000000))
+        }
+        val surface = if (isLight) {
+            Color(0xFFFFFFFF)
+        } else {
+            blendColor(bg, Color.White, if (isStrong) 0.06f else 0.04f)
+        }
+        val elevated = if (isLight) {
+            Color(0xFFE2E8F0)
+        } else {
+            blendColor(bg, Color.White, if (isStrong) 0.11f else 0.08f)
+        }
+        val border = if (isLight) {
+            if (isStrong) Color(0xFF94A3B8) else Color(0xFFCBD5E1)
+        } else {
+            blendColor(bg, Color.White, if (isStrong) 0.22f else 0.13f)
+        }
+        val fg = if (isLight) {
+            Color(0xFF0F172A)
+        } else {
+            parseHexColor(key.foregroundHex, Color.White)
+        }
+        val secondary = if (isLight) {
+            if (isStrong) Color(0xFF334155) else Color(0xFF475569)
+        } else {
+            fg.copy(alpha = if (isStrong) 0.78f else 0.64f)
+        }
+        val rawAccent = parseHexColor(key.accentHex, Color(0xFFFFC799))
+        val accent = ensureReadableAccent(
+            rawAccent = rawAccent,
+            againstSurface = surface,
+            isLightMode = isLight,
+            minContrast = if (isLight) 4.8f else 4.5f
+        )
+        val darkInk = Color(0xFF070708)
+        val lightInk = Color.White
+        val onAccent = if (contrastRatio(accent, lightInk) >= contrastRatio(accent, darkInk)) {
+            lightInk
+        } else {
+            darkInk
+        }
+        return ResolvedAppearancePalette(
+            backgroundColor = bg,
+            surfaceColor = surface,
+            elevatedSurfaceColor = elevated,
+            borderColor = border,
+            foregroundColor = fg,
+            secondaryTextColor = secondary,
+            rawAccentColor = rawAccent,
+            accentColor = accent,
+            onAccentColor = onAccent,
+            aiStudioAccentColor = if (isLight) Color(0xFF0369A1) else Color(0xFF7DD3FC),
+            successColor = if (isLight) Color(0xFF047857) else EmeraldOnline,
+            errorColor = if (isLight) Color(0xFFB91C1C) else CrimsonError,
+            codeKeywordColor = if (isLight) Color(0xFF0E7490) else Color(0xFF56B6C2),
+            codeStringColor = if (isLight) Color(0xFF15803D) else Color(0xFF98C379)
+        )
+    }
+}
+
+@Immutable
 data class AppearanceSettings(
     val themeMode: AntigravityThemeMode = AntigravityThemeMode.DARK,
     val contrastMode: AntigravityContrastMode = AntigravityContrastMode.STRONG,
@@ -141,100 +255,41 @@ data class AppearanceSettings(
     val isNotifyOnlyInBackground: Boolean = false,
     val lastSignedInUid: String = "",
     val isBackgroundKeepAliveEnabled: Boolean = true,
-    val isSmoothAnimationsEnabled: Boolean = true
+    val isSmoothAnimationsEnabled: Boolean = true,
+    val resolvedIsLightMode: Boolean? = null
 ) {
     val developerName: String get() = DeveloperAttribution.NAME
     val developerEmail: String get() = DeveloperAttribution.EMAIL
     val developerGithub: String get() = DeveloperAttribution.GITHUB_USERNAME
+
     val isLightMode: Boolean
-        get() = themeMode == AntigravityThemeMode.LIGHT
+        get() = resolvedIsLightMode ?: (themeMode == AntigravityThemeMode.LIGHT)
 
-    val backgroundColor: Color
-        get() = if (isLightMode) {
-            Color(0xFFEFF3F8)
-        } else {
-            parseHexColor(backgroundHex, Color(0xFF000000))
-        }
-
-    val surfaceColor: Color
-        get() = if (isLightMode) {
-            Color(0xFFFFFFFF)
-        } else {
-            blendColor(backgroundColor, Color.White, if (contrastMode == AntigravityContrastMode.STRONG) 0.06f else 0.04f)
-        }
-
-    val elevatedSurfaceColor: Color
-        get() = if (isLightMode) {
-            Color(0xFFE2E8F0)
-        } else {
-            blendColor(backgroundColor, Color.White, if (contrastMode == AntigravityContrastMode.STRONG) 0.11f else 0.08f)
-        }
-
-    val borderColor: Color
-        get() = if (isLightMode) {
-            if (contrastMode == AntigravityContrastMode.STRONG) Color(0xFF94A3B8) else Color(0xFFCBD5E1)
-        } else {
-            blendColor(backgroundColor, Color.White, if (contrastMode == AntigravityContrastMode.STRONG) 0.22f else 0.13f)
-        }
-
-    val foregroundColor: Color
-        get() = if (isLightMode) {
-            Color(0xFF0F172A)
-        } else {
-            parseHexColor(foregroundHex, Color.White)
-        }
-
-    val secondaryTextColor: Color
-        get() = if (isLightMode) {
-            if (contrastMode == AntigravityContrastMode.STRONG) Color(0xFF334155) else Color(0xFF475569)
-        } else {
-            foregroundColor.copy(alpha = if (contrastMode == AntigravityContrastMode.STRONG) 0.78f else 0.64f)
-        }
-
-    val rawAccentColor: Color
-        get() = parseHexColor(accentHex, Color(0xFFFFC799))
-
-    /**
-     * Automatically ensures WCAG AA+ legibility of the accent color on the active Light or Dark
-     * surface while preserving the user's chosen hue family (e.g., warm peach #FFC799 adapts into
-     * rich high-contrast burnt amber in Light Mode while remaining exact #FFC799 in Dark Mode).
-     */
-    val accentColor: Color
-        get() = ensureReadableAccent(
-            rawAccent = rawAccentColor,
-            againstSurface = surfaceColor,
+    @Transient
+    private val resolvedPalette: ResolvedAppearancePalette = AppearancePaletteCache.getOrCompute(
+        PaletteCacheKey(
             isLightMode = isLightMode,
-            minContrast = if (isLightMode) 4.8f else 4.5f
+            contrastMode = contrastMode,
+            backgroundHex = backgroundHex,
+            foregroundHex = foregroundHex,
+            accentHex = accentHex
         )
+    )
 
-    /**
-     * High-contrast text/icon color automatically chosen for solid [accentColor] filled controls.
-     */
-    val onAccentColor: Color
-        get() {
-            val darkInk = Color(0xFF070708)
-            val lightInk = Color.White
-            return if (contrastRatio(accentColor, lightInk) >= contrastRatio(accentColor, darkInk)) {
-                lightInk
-            } else {
-                darkInk
-            }
-        }
-
-    val aiStudioAccentColor: Color
-        get() = if (isLightMode) Color(0xFF0369A1) else Color(0xFF7DD3FC)
-
-    val successColor: Color
-        get() = if (isLightMode) Color(0xFF047857) else EmeraldOnline
-
-    val errorColor: Color
-        get() = if (isLightMode) Color(0xFFB91C1C) else CrimsonError
-
-    val codeKeywordColor: Color
-        get() = if (isLightMode) Color(0xFF0E7490) else Color(0xFF56B6C2)
-
-    val codeStringColor: Color
-        get() = if (isLightMode) Color(0xFF15803D) else Color(0xFF98C379)
+    val backgroundColor: Color get() = resolvedPalette.backgroundColor
+    val surfaceColor: Color get() = resolvedPalette.surfaceColor
+    val elevatedSurfaceColor: Color get() = resolvedPalette.elevatedSurfaceColor
+    val borderColor: Color get() = resolvedPalette.borderColor
+    val foregroundColor: Color get() = resolvedPalette.foregroundColor
+    val secondaryTextColor: Color get() = resolvedPalette.secondaryTextColor
+    val rawAccentColor: Color get() = resolvedPalette.rawAccentColor
+    val accentColor: Color get() = resolvedPalette.accentColor
+    val onAccentColor: Color get() = resolvedPalette.onAccentColor
+    val aiStudioAccentColor: Color get() = resolvedPalette.aiStudioAccentColor
+    val successColor: Color get() = resolvedPalette.successColor
+    val errorColor: Color get() = resolvedPalette.errorColor
+    val codeKeywordColor: Color get() = resolvedPalette.codeKeywordColor
+    val codeStringColor: Color get() = resolvedPalette.codeStringColor
 }
 
 fun parseHexColor(hex: String, fallback: Color): Color {
@@ -414,35 +469,89 @@ class AppearancePreferencesManager(context: Context) {
     }
 
     fun update(transform: (AppearanceSettings) -> AppearanceSettings) {
-        val rawNext = transform(_settings.value)
+        val prev = _settings.value
+        val rawNext = transform(prev)
+        val clampedX = rawNext.floatingHandleXFraction.coerceIn(0f, 1f)
+        val clampedY = rawNext.floatingHandleYFraction.coerceIn(0f, 1f)
         val next = rawNext.copy(
+            floatingHandleXFraction = clampedX,
+            floatingHandleYFraction = clampedY,
             lastActiveRemoteUrl = sanitizePersistedUrl(rawNext.lastActiveRemoteUrl)
         )
+        if (next == prev) return
         _settings.value = next
-        prefs.edit()
-            .putString("theme_mode", next.themeMode.name)
-            .putString("contrast_mode", next.contrastMode.name)
-            .putString("font_family", next.fontFamilyName)
-            .putInt("font_size_px", next.fontSizePx)
-            .putString("preset_name", next.presetName)
-            .putString("bg_hex_v2", next.backgroundHex)
-            .putString("fg_hex", next.foregroundHex)
-            .putString("accent_hex", next.accentHex)
-            .putBoolean("fullscreen_bars_hidden_v2", next.isFullscreenBarsHidden)
-            .putBoolean("biometric_lock_enabled", next.isBiometricLockEnabled)
-            .putBoolean("approval_notifications_enabled", next.isApprovalNotificationsEnabled)
-            .putBoolean("auto_reconnect_enabled", next.isAutoReconnectEnabled)
-            .putFloat("floating_handle_x_fraction", next.floatingHandleXFraction.coerceIn(0f, 1f))
-            .putFloat("floating_handle_y_fraction", next.floatingHandleYFraction.coerceIn(0f, 1f))
-            .putString("last_active_remote_url", next.lastActiveRemoteUrl)
-            .putBoolean("material_you_dynamic_enabled_v2", next.isMaterialYouDynamicEnabled)
-            .putBoolean("frosted_glass_enabled", next.isFrostedGlassEnabled)
-            .putBoolean("app_event_notifications_enabled", next.isAppEventNotificationsEnabled)
-            .putBoolean("notify_only_in_background", next.isNotifyOnlyInBackground)
-            .putString("last_signed_in_uid", next.lastSignedInUid)
-            .putBoolean("background_keep_alive_enabled", next.isBackgroundKeepAliveEnabled)
-            .putBoolean("smooth_animations_enabled", next.isSmoothAnimationsEnabled)
-            .apply()
+
+        val editor = prefs.edit()
+        var dirty = false
+        if (next.themeMode != prev.themeMode) {
+            editor.putString("theme_mode", next.themeMode.name); dirty = true
+        }
+        if (next.contrastMode != prev.contrastMode) {
+            editor.putString("contrast_mode", next.contrastMode.name); dirty = true
+        }
+        if (next.fontFamilyName != prev.fontFamilyName) {
+            editor.putString("font_family", next.fontFamilyName); dirty = true
+        }
+        if (next.fontSizePx != prev.fontSizePx) {
+            editor.putInt("font_size_px", next.fontSizePx); dirty = true
+        }
+        if (next.presetName != prev.presetName) {
+            editor.putString("preset_name", next.presetName); dirty = true
+        }
+        if (next.backgroundHex != prev.backgroundHex) {
+            editor.putString("bg_hex_v2", next.backgroundHex); dirty = true
+        }
+        if (next.foregroundHex != prev.foregroundHex) {
+            editor.putString("fg_hex", next.foregroundHex); dirty = true
+        }
+        if (next.accentHex != prev.accentHex) {
+            editor.putString("accent_hex", next.accentHex); dirty = true
+        }
+        if (next.isFullscreenBarsHidden != prev.isFullscreenBarsHidden) {
+            editor.putBoolean("fullscreen_bars_hidden_v2", next.isFullscreenBarsHidden); dirty = true
+        }
+        if (next.isBiometricLockEnabled != prev.isBiometricLockEnabled) {
+            editor.putBoolean("biometric_lock_enabled", next.isBiometricLockEnabled); dirty = true
+        }
+        if (next.isApprovalNotificationsEnabled != prev.isApprovalNotificationsEnabled) {
+            editor.putBoolean("approval_notifications_enabled", next.isApprovalNotificationsEnabled); dirty = true
+        }
+        if (next.isAutoReconnectEnabled != prev.isAutoReconnectEnabled) {
+            editor.putBoolean("auto_reconnect_enabled", next.isAutoReconnectEnabled); dirty = true
+        }
+        if (next.floatingHandleXFraction != prev.floatingHandleXFraction) {
+            editor.putFloat("floating_handle_x_fraction", next.floatingHandleXFraction); dirty = true
+        }
+        if (next.floatingHandleYFraction != prev.floatingHandleYFraction) {
+            editor.putFloat("floating_handle_y_fraction", next.floatingHandleYFraction); dirty = true
+        }
+        if (next.lastActiveRemoteUrl != prev.lastActiveRemoteUrl) {
+            editor.putString("last_active_remote_url", next.lastActiveRemoteUrl); dirty = true
+        }
+        if (next.isMaterialYouDynamicEnabled != prev.isMaterialYouDynamicEnabled) {
+            editor.putBoolean("material_you_dynamic_enabled_v2", next.isMaterialYouDynamicEnabled); dirty = true
+        }
+        if (next.isFrostedGlassEnabled != prev.isFrostedGlassEnabled) {
+            editor.putBoolean("frosted_glass_enabled", next.isFrostedGlassEnabled); dirty = true
+        }
+        if (next.isAppEventNotificationsEnabled != prev.isAppEventNotificationsEnabled) {
+            editor.putBoolean("app_event_notifications_enabled", next.isAppEventNotificationsEnabled); dirty = true
+        }
+        if (next.isNotifyOnlyInBackground != prev.isNotifyOnlyInBackground) {
+            editor.putBoolean("notify_only_in_background", next.isNotifyOnlyInBackground); dirty = true
+        }
+        if (next.lastSignedInUid != prev.lastSignedInUid) {
+            editor.putString("last_signed_in_uid", next.lastSignedInUid); dirty = true
+        }
+        if (next.isBackgroundKeepAliveEnabled != prev.isBackgroundKeepAliveEnabled) {
+            editor.putBoolean("background_keep_alive_enabled", next.isBackgroundKeepAliveEnabled); dirty = true
+        }
+        if (next.isSmoothAnimationsEnabled != prev.isSmoothAnimationsEnabled) {
+            editor.putBoolean("smooth_animations_enabled", next.isSmoothAnimationsEnabled); dirty = true
+        }
+        if (dirty) {
+            editor.apply()
+        }
     }
 
     fun applyPreset(preset: AntigravityThemePreset) {

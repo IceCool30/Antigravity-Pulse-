@@ -434,13 +434,20 @@ internal fun SettingsCustomizeAppearanceBlock(
                                 .testTag("code_preview_box")
                         ) {
                             val activeTheme = LocalAppearanceSettings.current
-                            val codeFontSize = (settings.fontSizePx + 1).sp
-                            Text(
-                                text = buildAnnotatedString {
+                            val codeKeywordColor = activeTheme.codeKeywordColor
+                            val codeStringColor = activeTheme.codeStringColor
+                            val codePreviewText = remember(
+                                secondaryFg,
+                                codeKeywordColor,
+                                codeStringColor,
+                                accent,
+                                fg
+                            ) {
+                                buildAnnotatedString {
                                     withStyle(SpanStyle(color = secondaryFg)) {
                                         append("// Greet a user by name\n")
                                     }
-                                    withStyle(SpanStyle(color = activeTheme.codeKeywordColor)) {
+                                    withStyle(SpanStyle(color = codeKeywordColor)) {
                                         append("const ")
                                     }
                                     withStyle(SpanStyle(color = accent)) {
@@ -458,22 +465,26 @@ internal fun SettingsCustomizeAppearanceBlock(
                                     withStyle(SpanStyle(color = fg)) {
                                         append(") => {\n  ")
                                     }
-                                    withStyle(SpanStyle(color = activeTheme.codeKeywordColor)) {
+                                    withStyle(SpanStyle(color = codeKeywordColor)) {
                                         append("return ")
                                     }
-                                    withStyle(SpanStyle(color = activeTheme.codeStringColor)) {
+                                    withStyle(SpanStyle(color = codeStringColor)) {
                                         append("`Hello, \${")
                                     }
                                     withStyle(SpanStyle(color = fg)) {
                                         append("name")
                                     }
-                                    withStyle(SpanStyle(color = activeTheme.codeStringColor)) {
+                                    withStyle(SpanStyle(color = codeStringColor)) {
                                         append("}!`")
                                     }
                                     withStyle(SpanStyle(color = fg)) {
                                         append(";\n};")
                                     }
-                                },
+                                }
+                            }
+                            val codeFontSize = (settings.fontSizePx + 1).sp
+                            Text(
+                                text = codePreviewText,
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = codeFontSize,
                                 lineHeight = (settings.fontSizePx + 8).sp

@@ -83,6 +83,8 @@ import com.example.ui.components.OfflineContinuityOverlay
 import com.example.ui.components.PinnedWebViewHost
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalAppearanceSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Full-screen lazy RAM-pinned **T3 Code Web** workspace (`https://app.t3.codes/`).
@@ -109,7 +111,9 @@ fun T3CodeWebScreen(
     val context = LocalContext.current
 
     LaunchedEffect(Unit) {
-        T3CodePinnedWebViewManager.ensureEnvironmentsLoaded(context)
+        withContext(Dispatchers.IO) {
+            T3CodePinnedWebViewManager.ensureEnvironmentsLoaded(context)
+        }
     }
 
     val environments by T3CodePinnedWebViewManager.savedEnvironments.collectAsStateWithLifecycle()
@@ -466,7 +470,7 @@ fun T3CodeWebScreen(
     // In-App OAuth / window.open Popup Dialog
     popupWebView?.let { activePopup ->
         BackHandler(enabled = true) {
-            T3CodePinnedWebViewManager.dismissPopupWebView()
+            T3CodePinnedWebViewManager.goBack()
         }
         Dialog(
             onDismissRequest = { T3CodePinnedWebViewManager.dismissPopupWebView() },
@@ -542,13 +546,15 @@ fun T3CodeWebScreen(
                         }
                     }
                     HorizontalDivider(color = border)
-                    PinnedWebViewHost(
-                        isWorkspaceActive = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                        webViewProvider = { activePopup }
-                    )
+                    key(activePopup) {
+                        PinnedWebViewHost(
+                            isWorkspaceActive = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            webViewProvider = { activePopup }
+                        )
+                    }
                 }
             }
         }

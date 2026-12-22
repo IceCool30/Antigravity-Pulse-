@@ -1,11 +1,11 @@
 {
-    "tagName":  "v1.2.7",
-    "versionName":  "1.2.7",
-    "publishedAt":  "2026-11-25T11:18:12Z",
-    "releaseNotes":  "Fixed unreadable in-app notification banners, added Google Sign-In browser fallback and reliable auth state sync, and removed Firestore labels from Cloud Sync.",
-    "apkUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.7/Antigravity-Pulse-v1.2.7.apk",
-    "apkSizeBytes":  41974925,
-    "sha256":  "ef66e98aa9c30738f05537dddb83724cb9b0ba28457ea38ae1dd4a49f961519f",
-    "sha256SumsUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.7/SHA256SUMS.txt",
-    "releaseNotesUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/tag/v1.2.7"
+    "tagName":  "v1.2.8",
+    "versionName":  "1.2.8",
+    "publishedAt":  "2026-12-22T08:55:05Z",
+    "releaseNotes":  "Major security, stability, and performance update: cryptographically verified in-app updates, R8 release hardening, Keystore-encrypted Desktop QR pairing, fixed Cloud Sync re-sign-in, Biometric Lock hardening, WebView security \u0026 LRU memory eviction, and smoother Compose rendering.",
+    "apkUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.8/Antigravity-Pulse-v1.2.8.apk",
+    "apkSizeBytes":  26819742,
+    "sha256":  "6b403750674bf38bc618f3ff9b73cbd7c5fcbf111c082008e5aa2e9a7766ca02",
+    "sha256SumsUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.8/SHA256SUMS.txt",
+    "releaseNotesUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/tag/v1.2.8"
 }

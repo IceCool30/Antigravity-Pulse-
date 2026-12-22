@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -16,6 +17,7 @@ import com.example.R
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class ParsedWebNotification(
@@ -24,13 +26,15 @@ data class ParsedWebNotification(
     val tag: String
 )
 
+typealias WebNotificationPayload = ParsedWebNotification
+
 /**
  * Centralized native Android notification manager for Antigravity Pulse.
  *
  * Bridges web notifications emitted by the connected Antigravity Remote PWA
  * (`window.Notification`, `ServiceWorkerRegistration.showNotification`, and custom
  * `antigravity:notify` events) as well as app-level events (host connections, Cloud Sync,
- * security warnings) into Android's native notification channels.
+ * app updates, security warnings) into Android's native notification channels.
  */
 object PulseNotificationManager {
     const val WEB_NOTIFY_CONSOLE_PREFIX = "__AG_PULSE_NOTIFY__:"
@@ -41,24 +45,47 @@ object PulseNotificationManager {
     const val CHANNEL_WORKSPACE_KEEP_ALIVE = "antigravity_workspace_keep_alive"
     const val KEEP_ALIVE_NOTIFICATION_ID = 1050
 
+    private const val NOTIFICATION_ID_CONNECTION = 1001
+    private const val NOTIFICATION_ID_CLOUD_SYNC = 1002
+    private const val NOTIFICATION_ID_APP_UPDATE = 1003
+    private const val NOTIFICATION_ID_TEST = 1099
+
     private const val MAX_TITLE_CHARS = 120
     private const val MAX_BODY_CHARS = 360
     private const val MAX_TAG_CHARS = 64
     private const val DEDUP_WINDOW_MS = 1_500L
+    private const val MAX_DEDUP_ENTRIES = 64
 
+    private val secureRandom = SecureRandom()
+    private val channelsCreated = AtomicBoolean(false)
     private val notificationIdCounter = AtomicInteger(2000)
     private val dedupLock = Any()
-    private var lastSignature: String = ""
-    private var lastDispatchedAtMs: Long = 0L
+
+    // Bounded LRU map keyed by notification signature -> monotonic elapsedRealtime timestamp
+    private val recentBurstMap = object : LinkedHashMap<String, Long>(MAX_DEDUP_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+            return size > MAX_DEDUP_ENTRIES
+        }
+    }
 
     /**
      * Per-process cryptographically random 128-bit bridge nonce kept inside closed JS IIFEs so
      * arbitrary page scripts or third-party trackers cannot forge console-bridged OS notifications.
      */
-    private val sessionBridgeNonce: String = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        .joinToString("") { "%02x".format(it) }
+    private val sessionBridgeNonce: String = createScopedBridgeNonce()
+
+    /**
+     * Generates a fresh cryptographically random 128-bit hex nonce for per-WebView bridge scoping.
+     */
+    fun createScopedBridgeNonce(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
 
     fun buildAuthenticatedConsolePrefix(): String = "$WEB_NOTIFY_CONSOLE_PREFIX$sessionBridgeNonce:"
+
+    fun buildAuthenticatedConsolePrefix(nonce: String): String = "$WEB_NOTIFY_CONSOLE_PREFIX$nonce:"
 
     @Volatile
     var isAppInForeground: Boolean = true
@@ -80,8 +107,13 @@ object PulseNotificationManager {
 
     fun ensureChannelsCreated(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!channelsCreated.compareAndSet(false, true)) return
+
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            ?: return
+        if (manager == null) {
+            channelsCreated.set(false)
+            return
+        }
 
         val agentChannel = NotificationChannel(
             CHANNEL_AGENT_EVENTS,
@@ -107,7 +139,7 @@ object PulseNotificationManager {
             "Cloud Sync & App Activity",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Cloud Sync backups, restores, and saved prompt confirmations."
+            description = "Cloud Sync backups, restores, app update alerts, and saved prompt confirmations."
             setShowBadge(false)
         }
 
@@ -122,25 +154,42 @@ object PulseNotificationManager {
             setSound(null, null)
         }
 
-        manager.createNotificationChannels(
-            listOf(agentChannel, connectionChannel, activityChannel, keepAliveChannel)
-        )
+        try {
+            manager.createNotificationChannels(
+                listOf(agentChannel, connectionChannel, activityChannel, keepAliveChannel)
+            )
+        } catch (_: Exception) {
+            channelsCreated.set(false)
+        }
     }
 
     /**
      * Strictly verifies our per-process cryptographic bridge nonce (constant-time) before
-     * accepting any WebView console-bridged notification payload, preventing untrusted page
-     * scripts from spoofing native Android notifications.
+     * accepting any WebView console-bridged notification payload.
      */
     fun parseAuthenticatedWebNotificationPayload(rawMessage: String?): ParsedWebNotification? {
-        if (rawMessage.isNullOrBlank() || !rawMessage.startsWith(WEB_NOTIFY_CONSOLE_PREFIX)) {
+        return parseAuthenticatedWebNotificationPayload(rawMessage, sessionBridgeNonce)
+    }
+
+    /**
+     * Strictly verifies a caller-supplied per-WebView cryptographic [expectedNonce] (constant-time)
+     * before accepting any WebView console-bridged notification payload.
+     */
+    fun parseAuthenticatedWebNotificationPayload(
+        rawMessage: String?,
+        expectedNonce: String
+    ): WebNotificationPayload? {
+        if (expectedNonce.isBlank() ||
+            rawMessage.isNullOrBlank() ||
+            !rawMessage.startsWith(WEB_NOTIFY_CONSOLE_PREFIX)
+        ) {
             return null
         }
         val remainder = rawMessage.removePrefix(WEB_NOTIFY_CONSOLE_PREFIX)
         val colonIdx = remainder.indexOf(':')
         if (colonIdx <= 0) return null
         val suppliedNonce = remainder.substring(0, colonIdx)
-        val expectedBytes = sessionBridgeNonce.toByteArray(Charsets.UTF_8)
+        val expectedBytes = expectedNonce.toByteArray(Charsets.UTF_8)
         val suppliedBytes = suppliedNonce.toByteArray(Charsets.UTF_8)
         if (!MessageDigest.isEqual(expectedBytes, suppliedBytes)) {
             return null
@@ -150,10 +199,10 @@ object PulseNotificationManager {
     }
 
     /**
-     * Safely parses and sanitizes a console-bridged Web Notification payload emitted by
-     * our WebView polyfill. Returns null if the message does not match our protocol or is empty.
+     * Unauthenticated parser kept internal for protocol/sanitization unit testing only.
+     * Production WebView bridges MUST use [parseAuthenticatedWebNotificationPayload].
      */
-    fun parseWebNotificationConsolePayload(rawMessage: String?): ParsedWebNotification? {
+    internal fun parseWebNotificationConsolePayload(rawMessage: String?): ParsedWebNotification? {
         if (rawMessage.isNullOrBlank() || !rawMessage.startsWith(WEB_NOTIFY_CONSOLE_PREFIX)) {
             return null
         }
@@ -229,7 +278,7 @@ object PulseNotificationManager {
             priority = NotificationCompat.PRIORITY_DEFAULT,
             category = NotificationCompat.CATEGORY_STATUS,
             tag = "connection_status",
-            stableId = 1001
+            stableId = NOTIFICATION_ID_CONNECTION
         )
     }
 
@@ -240,7 +289,7 @@ object PulseNotificationManager {
     ): Boolean {
         val cleanTitle = sanitizeText(title, MAX_TITLE_CHARS).ifBlank { "Antigravity Pulse" }
         val cleanBody = sanitizeText(body, MAX_BODY_CHARS)
-        if (cleanBody.isBlank() || isDuplicateBurst("app|$cleanTitle|$cleanBody")) {
+        if (cleanBody.isBlank() || isDuplicateBurst("cloud_sync|$cleanTitle|$cleanBody")) {
             return false
         }
 
@@ -251,8 +300,35 @@ object PulseNotificationManager {
             body = cleanBody,
             priority = NotificationCompat.PRIORITY_LOW,
             category = NotificationCompat.CATEGORY_STATUS,
-            tag = "app_activity",
-            stableId = 1002
+            tag = "cloud_sync",
+            stableId = NOTIFICATION_ID_CLOUD_SYNC
+        )
+    }
+
+    /**
+     * Posts an App Update notification with its own dedicated tag & ID so it never overwrites
+     * or collides with Cloud Sync activity notifications.
+     */
+    fun showUpdateNotification(
+        context: Context,
+        title: String,
+        body: String
+    ): Boolean {
+        val cleanTitle = sanitizeText(title, MAX_TITLE_CHARS).ifBlank { "Update Available" }
+        val cleanBody = sanitizeText(body, MAX_BODY_CHARS)
+        if (cleanBody.isBlank() || isDuplicateBurst("app_update|$cleanTitle|$cleanBody")) {
+            return false
+        }
+
+        return postNotification(
+            context = context,
+            channelId = CHANNEL_APP_ACTIVITY,
+            title = cleanTitle,
+            body = cleanBody,
+            priority = NotificationCompat.PRIORITY_DEFAULT,
+            category = NotificationCompat.CATEGORY_RECOMMENDATION,
+            tag = "app_update",
+            stableId = NOTIFICATION_ID_APP_UPDATE
         )
     }
 
@@ -265,7 +341,7 @@ object PulseNotificationManager {
             priority = NotificationCompat.PRIORITY_HIGH,
             category = NotificationCompat.CATEGORY_MESSAGE,
             tag = "pulse_test_notification",
-            stableId = 1099
+            stableId = NOTIFICATION_ID_TEST
         )
     }
 
@@ -389,23 +465,25 @@ object PulseNotificationManager {
         }
     }
 
-    private fun isDuplicateBurst(signature: String): Boolean {
-        val now = System.currentTimeMillis()
+    internal fun isDuplicateBurst(
+        signature: String,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime()
+    ): Boolean {
         synchronized(dedupLock) {
-            val isDup = signature == lastSignature && (now - lastDispatchedAtMs) < DEDUP_WINDOW_MS
-            if (!isDup) {
-                lastSignature = signature
-                lastDispatchedAtMs = now
+            val previousAt = recentBurstMap[signature]
+            if (previousAt != null && (nowElapsedMs - previousAt) < DEDUP_WINDOW_MS) {
+                return true
             }
-            return isDup
+            recentBurstMap[signature] = nowElapsedMs
+            return false
         }
     }
 
     internal fun resetDedupForTests() {
         synchronized(dedupLock) {
-            lastSignature = ""
-            lastDispatchedAtMs = 0L
+            recentBurstMap.clear()
         }
+        channelsCreated.set(false)
     }
 
     private fun sanitizeText(raw: String?, maxLen: Int): String {

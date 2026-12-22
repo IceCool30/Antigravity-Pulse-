@@ -82,6 +82,11 @@ object T3CodePinnedWebViewManager {
     private var savedStateBackup: WebViewStateBackup? = null
     private var pendingRestoreScroll: Pair<Int, Int>? = null
     private var pinnedSinceElapsedMs: Long = 0L
+    private var lastAccessedElapsedMs: Long = 0L
+    private var bridgeNonce: String = WebViewSecurityPolicy.createScopedBridgeNonce()
+
+    @Volatile
+    private var pageEventCallback: ((String) -> Unit)? = null
 
     private val _savedEnvironments = MutableStateFlow<List<T3EnvironmentProfile>>(listOf(CLOUD_ENVIRONMENT))
     val savedEnvironments: StateFlow<List<T3EnvironmentProfile>> = _savedEnvironments.asStateFlow()
@@ -118,7 +123,18 @@ object T3CodePinnedWebViewManager {
 
     fun pinnedSinceElapsedMs(): Long = pinnedSinceElapsedMs
 
+    fun lastAccessedElapsedMs(): Long = lastAccessedElapsedMs
+
+    fun isVisibleInForeground(): Boolean = pinnedWebView?.visibility == View.VISIBLE
+
     fun hasStateBackup(): Boolean = savedStateBackup != null
+
+    fun clearCachedSnapshot() {
+        val prev = _continuityState.value
+        if (prev.cachedSnapshot != null) {
+            _continuityState.value = prev.copy(cachedSnapshot = null)
+        }
+    }
 
     fun currentUrl(): String {
         val live = pinnedWebView?.url?.takeIf { RetainedWebViewManager.isSafeHttpUrl(it) }
@@ -489,16 +505,7 @@ object T3CodePinnedWebViewManager {
     }
 
     fun reloadCurrentPage() {
-        pinnedWebView?.let { wv ->
-            WebViewOfflineCacheHelper.runOnMainThread {
-                val live = wv.url
-                if (!live.isNullOrBlank() && RetainedWebViewManager.isSafeHttpUrl(live)) {
-                    wv.reload()
-                } else {
-                    wv.loadUrl(currentLoadedUrl.ifBlank { activeEnvironment().baseUrl })
-                }
-            }
-        }
+        reloadOrRetryLatest()
     }
 
     fun setDesktopMode(enabled: Boolean) {
@@ -583,7 +590,6 @@ object T3CodePinnedWebViewManager {
 
     fun dispatchKeepAliveHeartbeat() {
         WebViewOfflineCacheHelper.dispatchKeepAliveHeartbeat(pinnedWebView)
-        flushCookies()
     }
 
     fun saveStateBackup() {
@@ -594,6 +600,7 @@ object T3CodePinnedWebViewManager {
     }
 
     fun detachActivityContext() {
+        pageEventCallback = null
         WebViewOfflineCacheHelper.detachActivityContext(pinnedWebView)
         WebViewOfflineCacheHelper.detachActivityContext(_popupWebViewState.value)
     }
@@ -603,7 +610,9 @@ object T3CodePinnedWebViewManager {
         saveStateBackup()
         dismissPopupWebView()
         pinnedWebView = null
+        pageEventCallback = null
         pinnedSinceElapsedMs = 0L
+        lastAccessedElapsedMs = 0L
         currentLoadedUrl = ""
         WebViewOfflineCacheHelper.runOnMainThread {
             try {
@@ -637,7 +646,7 @@ object T3CodePinnedWebViewManager {
         val target = webView ?: return
         val candidateUrl = pageUrl ?: try { target.url.orEmpty() } catch (_: Exception) { "" }
         if (!isTrustedActiveOrigin(candidateUrl)) return
-        val prefix = PulseNotificationManager.buildAuthenticatedConsolePrefix()
+        val quotedPrefix = JSONObject.quote(WebViewSecurityPolicy.buildScopedConsolePrefix(bridgeNonce))
         val js = """
             (function() {
               try {
@@ -652,7 +661,7 @@ object T3CodePinnedWebViewManager {
                       body: String(opts.body || '').slice(0, 360),
                       tag: String(opts.tag || 't3_code_web').slice(0, 64)
                     };
-                    nativeConsoleInfo('$prefix' + JSON.stringify(payload));
+                    nativeConsoleInfo($quotedPrefix + JSON.stringify(payload));
                   } catch (e) {}
                 }
                 function T3Notification(title, options) {
@@ -699,8 +708,7 @@ object T3CodePinnedWebViewManager {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createPopupWebView(
-        uiContext: Context,
-        onPageEvent: (String) -> Unit
+        uiContext: Context
     ): WebView {
         dismissPopupWebView()
         return WebViewOfflineCacheHelper.createDisplayAwareWebView(uiContext).apply {
@@ -769,12 +777,12 @@ object T3CodePinnedWebViewManager {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     if (!url.isNullOrBlank() && RetainedWebViewManager.isSafeHttpUrl(url)) {
-                        _popupUrlState.value = RetainedWebViewManager.stripSensitiveUrlCredentials(url)
+                        _popupUrlState.value = WebViewSecurityPolicy.stripSensitiveQueryParams(url)
                     }
                 }
 
-                override fun onPageCommitVisible(view: WebView?, url: String?) {
-                    super.onPageCommitVisible(view, url)
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
                     val isErrorPage = url.isNullOrBlank() ||
                         url.startsWith("chrome-error:", ignoreCase = true) ||
                         url.startsWith("about:", ignoreCase = true)
@@ -791,10 +799,6 @@ object T3CodePinnedWebViewManager {
                             }
                         }
                     }
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
                     flushCookies()
                 }
 
@@ -804,25 +808,55 @@ object T3CodePinnedWebViewManager {
                     error: SslError?
                 ) {
                     handler?.cancel()
-                    onPageEvent("Blocked untrusted SSL certificate in T3 Code auth popup.")
+                    pageEventCallback?.invoke("Blocked untrusted SSL certificate in T3 Code auth popup.")
                     dismissPopupWebView()
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    dismissPopupWebView()
+                    pageEventCallback?.invoke("T3 Code popup renderer closed safely.")
+                    return true
                 }
             }
         }
     }
 
     fun clearSensitiveBrowsingData(context: Context? = null) {
+        _continuityState.value = WebViewContinuityState()
+        _canGoBackState.value = false
         dismissPopupWebView()
         val oldView = pinnedWebView
         pinnedWebView = null
+        pageEventCallback = null
+        bridgeNonce = WebViewSecurityPolicy.createScopedBridgeNonce()
+        prefsLoaded = false
+        currentLoadedUrl = ""
+        lastGoodUrl = T3_CLOUD_DEFAULT_URL
+        mainFrameFailedInCurrentLoad = false
+        savedStateBackup = null
+        pendingRestoreScroll = null
+        pinnedSinceElapsedMs = 0L
+        lastAccessedElapsedMs = 0L
+        _savedEnvironments.value = listOf(CLOUD_ENVIRONMENT)
+        _activeEnvironmentId.value = T3_CLOUD_ENV_ID
+        _currentUrlState.value = T3_CLOUD_DEFAULT_URL
+        _isDesktopModeState.value = false
+        WebViewOfflineCacheHelper.runOnMainThread {
+            try {
+                oldView?.stopLoading()
+                oldView?.loadUrl("about:blank")
+                oldView?.clearCache(true)
+                oldView?.clearHistory()
+                oldView?.clearFormData()
+                (oldView?.parent as? ViewGroup)?.removeView(oldView)
+                oldView?.destroy()
+            } catch (_: Exception) {
+            }
+        }
         try {
-            oldView?.stopLoading()
-            oldView?.loadUrl("about:blank")
-            oldView?.clearCache(true)
-            oldView?.clearHistory()
-            oldView?.clearFormData()
-            (oldView?.parent as? ViewGroup)?.removeView(oldView)
-            oldView?.destroy()
             val cookieManager = CookieManager.getInstance()
             cookieManager.removeSessionCookies(null)
             cookieManager.removeAllCookies(null)
@@ -837,22 +871,6 @@ object T3CodePinnedWebViewManager {
             }
         } catch (_: Exception) {
         }
-        _continuityState.value.cachedSnapshot?.let { bmp ->
-            if (!bmp.isRecycled) bmp.recycle()
-        }
-        prefsLoaded = false
-        currentLoadedUrl = ""
-        lastGoodUrl = T3_CLOUD_DEFAULT_URL
-        mainFrameFailedInCurrentLoad = false
-        savedStateBackup = null
-        pendingRestoreScroll = null
-        pinnedSinceElapsedMs = 0L
-        _savedEnvironments.value = listOf(CLOUD_ENVIRONMENT)
-        _activeEnvironmentId.value = T3_CLOUD_ENV_ID
-        _currentUrlState.value = T3_CLOUD_DEFAULT_URL
-        _isDesktopModeState.value = false
-        _continuityState.value = WebViewContinuityState()
-        _canGoBackState.value = false
         _rendererGeneration.value = _rendererGeneration.value + 1
         WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
     }
@@ -865,9 +883,12 @@ object T3CodePinnedWebViewManager {
     ): WebView {
         ensureEnvironmentsLoaded(context)
         domLagBoosterActive = domLagBooster
+        pageEventCallback = onPageEvent
+        lastAccessedElapsedMs = android.os.SystemClock.elapsedRealtime()
         val webView = pinnedWebView?.also {
             WebViewOfflineCacheHelper.attachActivityContext(it, context)
         } ?: WebViewOfflineCacheHelper.createDisplayAwareWebView(context).apply {
+            bridgeNonce = WebViewSecurityPolicy.createScopedBridgeNonce()
             try {
                 WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
             } catch (_: Exception) {
@@ -900,9 +921,9 @@ object T3CodePinnedWebViewManager {
                 saveFormData = false
                 setGeolocationEnabled(false)
                 allowContentAccess = false
-                // Support OAuth sign-in popups & window.open flows safely via onCreateWindow
+                // Support user-initiated OAuth sign-in popups safely via onCreateWindow (block auto popups)
                 setSupportMultipleWindows(true)
-                javaScriptCanOpenWindowsAutomatically = true
+                javaScriptCanOpenWindowsAutomatically = false
                 cacheMode = WebSettings.LOAD_DEFAULT
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -936,8 +957,9 @@ object T3CodePinnedWebViewManager {
                     isUserGesture: Boolean,
                     resultMsg: Message?
                 ): Boolean {
+                    if (!isUserGesture) return false
                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                    val popupView = createPopupWebView(this@apply.context, onPageEvent)
+                    val popupView = createPopupWebView(this@apply.context)
                     _popupWebViewState.value = popupView
                     transport.webView = popupView
                     resultMsg.sendToTarget()
@@ -979,8 +1001,12 @@ object T3CodePinnedWebViewManager {
                     val raw = consoleMessage?.message()
                     if (raw != null && raw.startsWith(PulseNotificationManager.WEB_NOTIFY_CONSOLE_PREFIX)) {
                         val activePageUrl = try { pinnedWebView?.url.orEmpty() } catch (_: Exception) { "" }
-                        if (isTrustedActiveOrigin(activePageUrl)) {
-                            val parsed = PulseNotificationManager.parseAuthenticatedWebNotificationPayload(raw)
+                        val sourceMatchesTopLevel = WebViewSecurityPolicy.isSameOriginSource(
+                            consoleMessage.sourceId(),
+                            activePageUrl
+                        )
+                        if (sourceMatchesTopLevel && isTrustedActiveOrigin(activePageUrl)) {
+                            val parsed = WebViewSecurityPolicy.parseScopedWebNotificationPayload(raw, bridgeNonce)
                             if (parsed != null) {
                                 RetainedWebViewManager.onWebNotificationReceived?.invoke(
                                     parsed.title,
@@ -1029,13 +1055,10 @@ object T3CodePinnedWebViewManager {
                     if (!url.isNullOrBlank() && RetainedWebViewManager.isSafeHttpUrl(url)) {
                         mainFrameFailedInCurrentLoad = false
                         currentLoadedUrl = url
-                        val sanitized = RetainedWebViewManager.stripSensitiveUrlCredentials(url)
+                        val sanitized = WebViewSecurityPolicy.stripSensitiveQueryParams(url)
                         if (sanitized.isNotBlank()) {
                             lastGoodUrl = sanitized
                             _currentUrlState.value = sanitized
-                        }
-                        if (isTrustedActiveOrigin(url)) {
-                            injectNotificationShim(view, url)
                         }
                     }
                 }
@@ -1045,7 +1068,7 @@ object T3CodePinnedWebViewManager {
                     refreshCanGoBack(view)
                     if (!url.isNullOrBlank() && RetainedWebViewManager.isSafeHttpUrl(url)) {
                         currentLoadedUrl = url
-                        val sanitized = RetainedWebViewManager.stripSensitiveUrlCredentials(url)
+                        val sanitized = WebViewSecurityPolicy.stripSensitiveQueryParams(url)
                         if (sanitized.isNotBlank()) {
                             lastGoodUrl = sanitized
                             _currentUrlState.value = sanitized
@@ -1086,7 +1109,7 @@ object T3CodePinnedWebViewManager {
                     error: SslError?
                 ) {
                     handler?.cancel()
-                    onPageEvent("Blocked untrusted SSL certificate in T3 Code workspace.")
+                    pageEventCallback?.invoke("Blocked untrusted SSL certificate in T3 Code workspace.")
                 }
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -1094,8 +1117,8 @@ object T3CodePinnedWebViewManager {
                     val isErrorPage = url.isNullOrBlank() ||
                         url.startsWith("chrome-error:", ignoreCase = true) ||
                         url.startsWith("about:", ignoreCase = true)
-                    if (!isErrorPage) {
-                        applyLagBooster(domLagBoosterActive)
+                    if (!isErrorPage && !url.isNullOrBlank() && isTrustedActiveOrigin(url)) {
+                        injectNotificationShim(view, url)
                     }
                 }
 
@@ -1109,7 +1132,7 @@ object T3CodePinnedWebViewManager {
                     if (!mainFrameFailedInCurrentLoad && !isErrorPage && RetainedWebViewManager.isSafeHttpUrl(url.orEmpty())) {
                         val safeLive = url.orEmpty()
                         currentLoadedUrl = safeLive
-                        val sanitized = RetainedWebViewManager.stripSensitiveUrlCredentials(safeLive)
+                        val sanitized = WebViewSecurityPolicy.stripSensitiveQueryParams(safeLive)
                         if (sanitized.isNotBlank()) {
                             lastGoodUrl = sanitized
                             _currentUrlState.value = sanitized
@@ -1130,6 +1153,7 @@ object T3CodePinnedWebViewManager {
                             pendingRestoreScroll = null
                             WebViewOfflineCacheHelper.restoreScrollOffset(view, sx, sy)
                         }
+                        captureLatestSnapshotIfHealthy(view)
                     }
                     if (!isErrorPage) {
                         applyLagBooster(domLagBoosterActive)
@@ -1140,6 +1164,7 @@ object T3CodePinnedWebViewManager {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
+                    dismissPopupWebView()
                     val crashedView = view ?: pinnedWebView
                     if (pinnedWebView === crashedView) {
                         pinnedWebView = null
@@ -1155,7 +1180,7 @@ object T3CodePinnedWebViewManager {
                     }
                     _rendererGeneration.value = _rendererGeneration.value + 1
                     WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
-                    onPageEvent("T3 Code renderer recovered at your last session.")
+                    pageEventCallback?.invoke("T3 Code renderer recovered at your last session.")
                     return true
                 }
             }
@@ -1172,7 +1197,7 @@ object T3CodePinnedWebViewManager {
             val backup = savedStateBackup
             val targetUrl = backup?.url?.takeIf { RetainedWebViewManager.isSafeHttpUrl(it) } ?: fallbackUrl
             currentLoadedUrl = targetUrl
-            lastGoodUrl = RetainedWebViewManager.stripSensitiveUrlCredentials(targetUrl).ifBlank { fallbackUrl }
+            lastGoodUrl = WebViewSecurityPolicy.stripSensitiveQueryParams(targetUrl).ifBlank { fallbackUrl }
             _currentUrlState.value = lastGoodUrl
             if (backup != null) {
                 pendingRestoreScroll = backup.scrollX to backup.scrollY

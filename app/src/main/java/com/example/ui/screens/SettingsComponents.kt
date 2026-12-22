@@ -330,7 +330,10 @@ internal fun SettingsPresetPickerDialog(
                     )
                     .testTag("preset_radio_list")
             ) {
-                items(OfficialAntigravityPresets) { preset ->
+                items(
+                    items = OfficialAntigravityPresets,
+                    key = { it.name }
+                ) { preset ->
                     val isSelected = preset.name == selectedPresetName
                     val presetBgColor = parseHexColor(preset.backgroundHex, Color.Black)
                     val presetAccentColor = parseHexColor(preset.accentHex, accent)
@@ -454,7 +457,10 @@ internal fun SettingsHexColorEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(quickSwatches) { swatchHex ->
+                    items(
+                        items = quickSwatches,
+                        key = { it }
+                    ) { swatchHex ->
                         val swatchColor = parseHexColor(swatchHex, accent)
                         Box(
                             modifier = Modifier

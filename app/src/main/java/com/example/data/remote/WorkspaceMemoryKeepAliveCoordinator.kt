@@ -40,6 +40,8 @@ object WorkspaceMemoryKeepAliveCoordinator {
     const val WORKSPACE_SUPABASE = "supabase"
     const val WORKSPACE_BROWSER = "browser"
 
+    private const val HEARTBEAT_COOKIE_FLUSH_INTERVAL_MS = 5 * 60 * 1000L
+
     private val _workspaceStatuses = MutableStateFlow<List<PinnedWorkspaceRamStatus>>(emptyList())
     val workspaceStatuses: StateFlow<List<PinnedWorkspaceRamStatus>> = _workspaceStatuses.asStateFlow()
 
@@ -54,6 +56,9 @@ object WorkspaceMemoryKeepAliveCoordinator {
 
     private val _releasedWorkspaceEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val releasedWorkspaceEvents: SharedFlow<String> = _releasedWorkspaceEvents.asSharedFlow()
+
+    @Volatile
+    private var lastCookieFlushElapsedMs: Long = 0L
 
     init {
         notifyWorkspaceTopologyChanged()
@@ -163,7 +168,14 @@ object WorkspaceMemoryKeepAliveCoordinator {
                 task()
             }
         }
-        _lastHeartbeatElapsedMs.value = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        if (tasks.isNotEmpty() && (now - lastCookieFlushElapsedMs) >= HEARTBEAT_COOKIE_FLUSH_INTERVAL_MS) {
+            lastCookieFlushElapsedMs = now
+            WebViewOfflineCacheHelper.runOnMainThread(delayMs = tasks.size * 160L + 80L) {
+                RetainedWebViewManager.flushCookies()
+            }
+        }
+        _lastHeartbeatElapsedMs.value = now
         notifyWorkspaceTopologyChanged()
     }
 
@@ -185,8 +197,60 @@ object WorkspaceMemoryKeepAliveCoordinator {
         if (PulseBrowserManager.isPinnedInRam()) {
             PulseBrowserManager.saveAllStateBackups()
         }
+        lastCookieFlushElapsedMs = SystemClock.elapsedRealtime()
         RetainedWebViewManager.flushCookies()
         notifyWorkspaceTopologyChanged()
+    }
+
+    private fun clearAllCachedSnapshots() {
+        RetainedWebViewManager.clearCachedSnapshot()
+        T3CodePinnedWebViewManager.clearCachedSnapshot()
+        AiStudioPinnedWebViewManager.clearCachedSnapshot()
+        DevWebWorkspaceRegistry.clearAllCachedSnapshots()
+        PulseBrowserManager.clearAllCachedSnapshots()
+    }
+
+    /**
+     * Evicts the oldest inactive (non-visible) pinned workspaces after saving their state backups,
+     * protecting the active foreground workspace from Android's Low Memory Killer (LMKD).
+     */
+    private fun evictOldestInactiveWorkspaces() {
+        PulseBrowserManager.hibernateOldestInactiveTabs(maxLive = 1)
+
+        data class EvictableCandidate(val id: String, val lastAccessedMs: Long)
+        val candidates = mutableListOf<EvictableCandidate>()
+
+        if (RetainedWebViewManager.isPinnedInRam() && !RetainedWebViewManager.isVisibleInForeground()) {
+            candidates += EvictableCandidate(WORKSPACE_REMOTE, RetainedWebViewManager.lastAccessedElapsedMs())
+        }
+        if (T3CodePinnedWebViewManager.isPinnedInRam() && !T3CodePinnedWebViewManager.isVisibleInForeground()) {
+            candidates += EvictableCandidate(WORKSPACE_T3_CODE, T3CodePinnedWebViewManager.lastAccessedElapsedMs())
+        }
+        if (AiStudioPinnedWebViewManager.isPinnedInRam() && !AiStudioPinnedWebViewManager.isVisibleInForeground()) {
+            candidates += EvictableCandidate(WORKSPACE_AI_STUDIO, AiStudioPinnedWebViewManager.lastAccessedElapsedMs())
+        }
+        DevWebWorkspace.entries.forEach { ws ->
+            val session = DevWebWorkspaceRegistry.session(ws)
+            if (session.isPinnedInRam() && !session.isVisibleInForeground()) {
+                val id = when (ws) {
+                    DevWebWorkspace.GEMINI -> WORKSPACE_GEMINI
+                    DevWebWorkspace.GITHUB -> WORKSPACE_GITHUB
+                    DevWebWorkspace.VERCEL -> WORKSPACE_VERCEL
+                    DevWebWorkspace.SUPABASE -> WORKSPACE_SUPABASE
+                }
+                candidates += EvictableCandidate(id, session.lastAccessedElapsedMs())
+            }
+        }
+        if (PulseBrowserManager.isPinnedInRam() && !PulseBrowserManager.isAnyTabVisibleInForeground()) {
+            candidates += EvictableCandidate(WORKSPACE_BROWSER, PulseBrowserManager.lastAccessedElapsedMs())
+        }
+
+        // Evict oldest inactive workspaces (keep at most 1 most-recently-used inactive standby if many exist)
+        val sorted = candidates.sortedBy { it.lastAccessedMs }
+        val toEvict = if (sorted.size > 1) sorted.dropLast(1) else sorted
+        toEvict.forEach { candidate ->
+            releaseWorkspaceFromRam(candidate.id)
+        }
     }
 
     /**
@@ -202,18 +266,30 @@ object WorkspaceMemoryKeepAliveCoordinator {
     }
 
     /**
-     * Responds to Android OS memory trim callbacks by snapshotting every live WebView's state
-     * bundle and flushing cookies—never forcibly destroying user workspaces so sessions stay live.
+     * Responds to Android OS memory trim callbacks in tiered stages:
+     * - `TRIM_MEMORY_RUNNING_LOW` / `TRIM_MEMORY_UI_HIDDEN` / `TRIM_MEMORY_BACKGROUND`:
+     *   Save state backups, flush cookies, and drop cached snapshot bitmaps to reclaim memory.
+     * - `TRIM_MEMORY_RUNNING_CRITICAL` / `TRIM_MEMORY_COMPLETE` / `TRIM_MEMORY_MODERATE`:
+     *   Save state backups, drop snapshots, hibernate excess browser tabs, and evict oldest
+     *   inactive WebViews so LMKD does not kill the whole process.
      */
     @Suppress("DEPRECATION")
     fun onSystemTrimMemory(level: Int) {
+        val isCritical = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+        val isLowOrHidden = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
         when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+            isCritical -> {
                 saveAllStateBackups()
+                clearAllCachedSnapshots()
+                evictOldestInactiveWorkspaces()
+            }
+            isLowOrHidden -> {
+                saveAllStateBackups()
+                clearAllCachedSnapshots()
             }
             else -> {
+                lastCookieFlushElapsedMs = SystemClock.elapsedRealtime()
                 RetainedWebViewManager.flushCookies()
             }
         }

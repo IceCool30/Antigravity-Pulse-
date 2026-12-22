@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -304,8 +305,9 @@ object WebViewOfflineCacheHelper {
     }
 
     /**
-     * Builds the idempotent JS snippet that injects/removes zero-wildcard lag-reduction CSS and
-     * re-applies lightweight GPU-heavy style fixes on SPA route changes (`pushState` / `popstate`).
+     * Builds a pure, cleanly reversible JS snippet that injects or removes a zero-wildcard
+     * lag-reduction `<style>` sheet without touching `getComputedStyle` or monkey-patching
+     * `history.pushState`/`replaceState`.
      */
     fun buildLagBoosterScript(
         enabled: Boolean,
@@ -319,8 +321,6 @@ object WebViewOfflineCacheHelper {
                     try {
                         var el = document.getElementById($quotedId);
                         if (el && el.parentNode) el.parentNode.removeChild(el);
-                        window.__agLagState = window.__agLagState || {};
-                        window.__agLagState[$quotedId] = false;
                     } catch (_e) {}
                 })();
             """.trimIndent()
@@ -329,81 +329,40 @@ object WebViewOfflineCacheHelper {
         return """
             (function() {
                 try {
+                    var head = document.head || document.documentElement;
+                    if (!head) return;
                     var id = $quotedId;
-                    window.__agLagState = window.__agLagState || {};
-                    window.__agLagState[id] = true;
-                    var apply = function() {
-                        var head = document.head || document.documentElement;
-                        if (!head) return;
-                        var el = document.getElementById(id);
-                        if (!el) {
-                            el = document.createElement('style');
-                            el.id = id;
-                            el.textContent = $quotedCss;
-                            head.appendChild(el);
-                        } else if (el.textContent !== $quotedCss) {
-                            el.textContent = $quotedCss;
-                        }
-                        if (window.requestAnimationFrame && !window.__agSweepQueued) {
-                            window.__agSweepQueued = true;
-                            window.requestAnimationFrame(function() {
-                                window.__agSweepQueued = false;
-                                if (!window.__agLagState || !window.__agLagState[id]) return;
-                                try {
-                                    var nodes = document.querySelectorAll(
-                                        'header, nav, footer, aside, dialog, mat-toolbar, ' +
-                                        '[role="banner"], [role="navigation"], [role="toolbar"], [role="dialog"], ' +
-                                        'main, [role="main"], body > div, #root > div, #app > div, app-root > div'
-                                    );
-                                    var limit = Math.min(nodes.length, 64);
-                                    for (var i = 0; i < limit; i++) {
-                                        var node = nodes[i];
-                                        if (!node || !node.style || node.dataset.agOpt === '1') continue;
-                                        var cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
-                                        if (!cs) continue;
-                                        if ((cs.backdropFilter && cs.backdropFilter !== 'none') ||
-                                            (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none')) {
-                                            node.style.setProperty('backdrop-filter', 'none', 'important');
-                                            node.style.setProperty('-webkit-backdrop-filter', 'none', 'important');
-                                        }
-                                        if (cs.backgroundAttachment === 'fixed') {
-                                            node.style.setProperty('background-attachment', 'scroll', 'important');
-                                        }
-                                        if (cs.scrollBehavior === 'smooth') {
-                                            node.style.setProperty('scroll-behavior', 'auto', 'important');
-                                        }
-                                        node.dataset.agOpt = '1';
-                                    }
-                                } catch (_sweepErr) {}
-                            });
-                        }
-                    };
-                    apply();
-                    window.__agLagHooks = window.__agLagHooks || {};
-                    if (!window.__agLagHooks[id] && window.history) {
-                        window.__agLagHooks[id] = true;
-                        var wrapHistory = function(methodName) {
-                            var orig = window.history[methodName];
-                            if (typeof orig !== 'function') return;
-                            window.history[methodName] = function() {
-                                var ret = orig.apply(this, arguments);
-                                if (window.__agLagState && window.__agLagState[id]) {
-                                    setTimeout(apply, 120);
-                                }
-                                return ret;
-                            };
-                        };
-                        wrapHistory('pushState');
-                        wrapHistory('replaceState');
-                        window.addEventListener('popstate', function() {
-                            if (window.__agLagState && window.__agLagState[id]) {
-                                setTimeout(apply, 120);
-                            }
-                        }, { passive: true });
+                    var el = document.getElementById(id);
+                    if (!el) {
+                        el = document.createElement('style');
+                        el.id = id;
+                        el.textContent = $quotedCss;
+                        head.appendChild(el);
+                    } else if (el.textContent !== $quotedCss) {
+                        el.textContent = $quotedCss;
                     }
                 } catch (_e) {}
             })();
         """.trimIndent()
+    }
+
+    /**
+     * Adjusts Chromium's renderer process priority: foreground active WebViews run at
+     * `RENDERER_PRIORITY_IMPORTANT`, while hidden background tabs drop to `RENDERER_PRIORITY_BOUND`
+     * with `waivedWhenNotVisible = true` so LMKD can reclaim hidden renderers cleanly before
+     * killing the host process.
+     */
+    fun updateRendererPriority(webView: WebView, isActive: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                if (isActive) {
+                    webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                } else {
+                    webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun applyWindowAttachedVisibility(webView: WebView, isActive: Boolean) {
@@ -445,6 +404,7 @@ object WebViewOfflineCacheHelper {
                 prev
             }
             if (previousState != isActive) {
+                updateRendererPriority(webView, isActive)
                 if (isActive) {
                     webView.onResume()
                     resumeTimersOnce(webView, force = true)
@@ -460,16 +420,15 @@ object WebViewOfflineCacheHelper {
     }
 
     /**
-     * Keeps JS timers running across all WebViews during Activity lifecycle transitions without
-     * waking up GPU/rAF rendering on hidden (`View.GONE`) background tabs.
+     * Keeps JS timers running across WebViews during Activity lifecycle transitions without
+     * calling `onResume()` on hidden or backgrounded WebViews, keeping the GPU compositor idle
+     * off-screen.
      */
-    fun keepTimersAliveWithoutResumingHidden(webView: WebView?) {
+    fun keepTimersAliveWithoutResumingHidden(webView: WebView?, resumeTimers: Boolean = false) {
         val target = webView ?: return
+        if (!resumeTimers) return
         try {
-            if (target.visibility == View.VISIBLE) {
-                target.onResume()
-                resumeTimersOnce(target)
-            }
+            resumeTimersOnce(target)
         } catch (_: Exception) {
         }
     }

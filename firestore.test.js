@@ -87,8 +87,11 @@ test("Authenticated owner: valid serverProfiles CRUD succeeds; javascript URLs a
     })
   );
 
-  // List query on user-scoped subcollection succeeds
+  // Bounded list query on user-scoped subcollection succeeds; unbounded list query is denied
   await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("serverProfiles").limit(100).get()
+  );
+  await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("serverProfiles").get()
   );
 
@@ -190,6 +193,9 @@ test("Authenticated owner: copilotPrompts CRUD succeeds while removed syncedSess
   );
 
   await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("copilotPrompts").limit(100).get()
+  );
+  await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("copilotPrompts").get()
   );
 });
@@ -262,12 +268,22 @@ test("Hardened rules reject anonymous tokens, metadata/backslash URLs, whitespac
     anonDb.collection("users").doc("anon_uid_1").collection("serverProfiles").get()
   );
 
-  // Reject cloud metadata & backslash-confusion endpointUrls
+  // Reject cloud metadata, obfuscated numeric/IPv6 metadata, malformed ports & backslash-confusion endpointUrls
   for (const badUrl of [
     "http://169.254.169.254/latest/meta-data",
     "http://metadata.google.internal/computeMetadata/v1/",
     "https://evil.com\\@trusted.example.com",
     "https://good.example.com/<script>alert(1)</script>",
+    "https://foo:99999999",
+    "https://:::",
+    "http://2852039166/latest/meta-data",
+    "http://0xa9fea9fe/latest/meta-data",
+    "http://0251.0376.0251.0376/latest/meta-data",
+    "http://[::ffff:169.254.169.254]/",
+    "http://[::ffff:a9fe:a9fe]/",
+    "http://[::ffff:0.0.0.0]/",
+    "http://[0:0:0:0:0:0:0:0]/",
+    "http://[fe80::1]/",
   ]) {
     await assertFails(
       aliceDb.collection("users").doc(ALICE_UID).collection("serverProfiles").doc("bad_url_test").set({
@@ -330,7 +346,13 @@ test("Hardened rules reject anonymous tokens, metadata/backslash URLs, whitespac
     })
   );
 
-  // Oversized list query (>100) must fail while <=100 succeeds
+  // Unbounded or oversized list queries (>100) must fail while 1..100 succeeds
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("serverProfiles").get()
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("copilotPrompts").get()
+  );
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).collection("serverProfiles").limit(500).get()
   );

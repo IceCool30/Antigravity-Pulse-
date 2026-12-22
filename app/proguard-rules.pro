@@ -1,21 +1,51 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Production R8 / ProGuard rules for Antigravity Pulse
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Preserve source line numbers and generics/annotations for runtime deserialization & crash diagnostics
+-keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep @androidx.annotation.Keep classes & members
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep *;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Firestore models & cloud serialization DTOs
+-keep class com.example.data.cloud.** { *; }
+-keepclassmembers class com.example.data.cloud.** {
+    public <init>(...);
+    <fields>;
+    <methods>;
+}
+
+# Room entities, DAOs, and generated database implementations
+-keep class com.example.data.local.** { *; }
+-keep class * extends androidx.room.RoomDatabase
+-dontwarn androidx.room.paging.**
+
+# AndroidX Credentials & Google Sign-In (Credential Manager / Google ID)
+-keep class androidx.credentials.** { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-keepclassmembers class androidx.credentials.** { *; }
+
+# ML Kit Barcode Scanning & CameraX (QR Pairing Scanner)
+-keep class com.google.mlkit.** { *; }
+-keep class androidx.camera.** { *; }
+-keepclassmembers class androidx.camera.** { *; }
+
+# Biometric App Lock
+-keep class androidx.biometric.** { *; }
+-keepclassmembers class androidx.biometric.** { *; }
+
+# Kotlin Metadata & Coroutines
+-keep class kotlin.Metadata { *; }
+-keep class kotlinx.coroutines.** { *; }
+-keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
+-keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+-keepclassmembers class kotlinx.coroutines.** {
+    volatile <fields>;
+}
+
+# WebView @JavascriptInterface methods (if any)
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

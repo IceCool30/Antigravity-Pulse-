@@ -65,10 +65,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -212,23 +214,36 @@ fun MovableFloatingControlPanel(
         var handleX by remember { mutableFloatStateOf(xFraction.coerceIn(0f, 1f) * maxHandleX) }
         var handleY by remember { mutableFloatStateOf(yFraction.coerceIn(0f, 1f) * maxHandleY) }
 
+        val latestMaxHandleX by rememberUpdatedState(maxHandleX)
+        val latestMaxHandleY by rememberUpdatedState(maxHandleY)
+        val latestOnExpandedChange by rememberUpdatedState(onExpandedChange)
+        val latestOnPersistPositionFraction by rememberUpdatedState(onPersistPositionFraction)
+
         LaunchedEffect(xFraction, yFraction, maxHandleX, maxHandleY) {
             handleX = (xFraction.coerceIn(0f, 1f) * maxHandleX).coerceIn(0f, maxHandleX)
             handleY = (yFraction.coerceIn(0f, 1f) * maxHandleY).coerceIn(0f, maxHandleY)
         }
 
         fun persistCurrentFractions() {
-            val nextXFrac = if (maxHandleX > 0f) (handleX / maxHandleX).coerceIn(0f, 1f) else 0f
-            val nextYFrac = if (maxHandleY > 0f) (handleY / maxHandleY).coerceIn(0f, 1f) else 0.42f
-            onPersistPositionFraction(nextXFrac, nextYFrac)
+            val curMaxX = latestMaxHandleX
+            val curMaxY = latestMaxHandleY
+            val nextXFrac = if (curMaxX > 0f) (handleX / curMaxX).coerceIn(0f, 1f) else 0f
+            val nextYFrac = if (curMaxY > 0f) (handleY / curMaxY).coerceIn(0f, 1f) else 0.42f
+            latestOnPersistPositionFraction(nextXFrac, nextYFrac)
         }
 
         if (!isExpanded) {
-            val isOnRightHalf = handleX > (maxHandleX * 0.5f)
-            val handleShape = when {
-                handleX <= edgeMarginPx -> RoundedCornerShape(topEnd = 14.dp, bottomEnd = 14.dp)
-                handleX >= (maxHandleX - edgeMarginPx) -> RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp)
-                else -> RoundedCornerShape(16.dp)
+            val isOnRightHalf by remember(maxHandleX) {
+                derivedStateOf { handleX > (maxHandleX * 0.5f) }
+            }
+            val handleShape by remember(maxHandleX, edgeMarginPx) {
+                derivedStateOf {
+                    when {
+                        handleX <= edgeMarginPx -> RoundedCornerShape(topEnd = 14.dp, bottomEnd = 14.dp)
+                        handleX >= (maxHandleX - edgeMarginPx) -> RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp)
+                        else -> RoundedCornerShape(16.dp)
+                    }
+                }
             }
 
             Row(
@@ -254,11 +269,11 @@ fun MovableFloatingControlPanel(
                         role = Role.Button
                         onClick(label = "Open Movable Side Panel Controls") {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onExpandedChange(true)
+                            latestOnExpandedChange(true)
                             true
                         }
                     }
-                    .pointerInput(maxHandleX, maxHandleY) {
+                    .pointerInput(Unit) {
                         val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
@@ -275,7 +290,7 @@ fun MovableFloatingControlPanel(
                                         persistCurrentFractions()
                                     } else {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onExpandedChange(true)
+                                        latestOnExpandedChange(true)
                                     }
                                     break
                                 }
@@ -285,13 +300,13 @@ fun MovableFloatingControlPanel(
                                     accumY += delta.y
                                     if (accumX * accumX + accumY * accumY > slop * slop) {
                                         dragged = true
-                                        handleX = (handleX + accumX).coerceIn(0f, maxHandleX)
-                                        handleY = (handleY + accumY).coerceIn(0f, maxHandleY)
+                                        handleX = (handleX + accumX).coerceIn(0f, latestMaxHandleX)
+                                        handleY = (handleY + accumY).coerceIn(0f, latestMaxHandleY)
                                         change.consume()
                                     }
                                 } else if (delta.x != 0f || delta.y != 0f) {
-                                    handleX = (handleX + delta.x).coerceIn(0f, maxHandleX)
-                                    handleY = (handleY + delta.y).coerceIn(0f, maxHandleY)
+                                    handleX = (handleX + delta.x).coerceIn(0f, latestMaxHandleX)
+                                    handleY = (handleY + delta.y).coerceIn(0f, latestMaxHandleY)
                                     change.consume()
                                 }
                             }
@@ -359,16 +374,14 @@ fun MovableFloatingControlPanel(
 
                 val maxPanelX = (containerWidthPx - panelSize.width - edgeMarginPx).coerceAtLeast(edgeMarginPx)
                 val maxPanelY = (containerHeightPx - panelSize.height - edgeMarginPx).coerceAtLeast(edgeMarginPx)
-                val clampedPanelX = handleX.coerceIn(edgeMarginPx, maxPanelX)
-                val clampedPanelY = handleY.coerceIn(edgeMarginPx, maxPanelY)
 
                 val panelShape = RoundedCornerShape(20.dp)
                 Column(
                     modifier = Modifier
                         .offset {
                             IntOffset(
-                                clampedPanelX.roundToInt(),
-                                clampedPanelY.roundToInt()
+                                handleX.coerceIn(edgeMarginPx, maxPanelX).roundToInt(),
+                                handleY.coerceIn(edgeMarginPx, maxPanelY).roundToInt()
                             )
                         }
                         .onSizeChanged { panelSize = it }
@@ -392,14 +405,14 @@ fun MovableFloatingControlPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(elevated.copy(alpha = if (isFrostedGlass) 0.55f else 0.88f))
-                        .pointerInput(maxHandleX, maxHandleY, maxPanelX, maxPanelY) {
+                        .pointerInput(Unit) {
                             detectDragGestures(
                                 onDragEnd = { persistCurrentFractions() },
                                 onDragCancel = { persistCurrentFractions() },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
-                                    handleX = (handleX + dragAmount.x).coerceIn(0f, maxHandleX)
-                                    handleY = (handleY + dragAmount.y).coerceIn(0f, maxHandleY)
+                                    handleX = (handleX + dragAmount.x).coerceIn(0f, latestMaxHandleX)
+                                    handleY = (handleY + dragAmount.y).coerceIn(0f, latestMaxHandleY)
                                 }
                             )
                         }

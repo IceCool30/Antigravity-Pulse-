@@ -2,17 +2,25 @@
 <network-security-config>
     <!--
         Trust only verified system Certificate Authorities (blocks rogue user-installed MITM CAs).
-        Cleartext HTTP is strictly prohibited for all cloud, OAuth, and first-party workspace domains.
-        Local LAN workstations may still use HTTP only when explicitly entered by the user;
-        HTTPS is always preferred and invalid SSL certificates are strictly cancelled in WebView.
+        Cleartext HTTP is strictly prohibited for all cloud, OAuth, update CDN, and first-party
+        workspace domains. Local LAN workstations may still use HTTP only when explicitly entered
+        by the user; HTTPS is always preferred and invalid SSL certificates are cancelled in WebView.
     -->
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="true">google.com</domain>
+        <domain includeSubdomains="true">aistudio.google.com</domain>
+        <domain includeSubdomains="true">accounts.google.com</domain>
+        <domain includeSubdomains="true">gemini.google.com</domain>
         <domain includeSubdomains="true">googleapis.com</domain>
         <domain includeSubdomains="true">gstatic.com</domain>
         <domain includeSubdomains="true">googleusercontent.com</domain>
         <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">api.github.com</domain>
         <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">raw.githubusercontent.com</domain>
+        <domain includeSubdomains="true">objects.githubusercontent.com</domain>
+        <domain includeSubdomains="true">release-assets.githubusercontent.com</domain>
+        <domain includeSubdomains="true">cdn.jsdelivr.net</domain>
         <domain includeSubdomains="true">vercel.com</domain>
         <domain includeSubdomains="true">supabase.com</domain>
         <domain includeSubdomains="true">supabase.co</domain>

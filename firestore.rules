@@ -27,15 +27,19 @@ service cloud.firestore {
       return url is string &&
              url.size() >= 8 &&
              url.size() <= 300 &&
-             // Strictly http(s)://host[:port][/safe-path] — blocks userinfo (@), query (?), fragment (#),
-             // backslashes, whitespace, quotes, angle brackets, and control characters
-             url.matches('^https?://[a-zA-Z0-9._:\\[\\]-]+(:[0-9]{1,5})?(/[a-zA-Z0-9._~/%+-]*)?$') &&
-             // Block link-local cloud metadata and unspecified addresses
-             !url.lower().matches('^https?://(0\\.0\\.0\\.0|169\\.254\\.|\\[?::\\]?|metadata\\.google\\.internal|metadata\\.goog|metadata(/|:|$)).*$');
+             // Strictly http(s)://(bracketed-ipv6|hostname-or-ipv4)[:port][/safe-path] — blocks userinfo (@),
+             // query (?), fragment (#), backslashes, whitespace, malformed ports, and control characters
+             url.matches('^https?://(\\[[0-9a-fA-F:]+\\]|[a-zA-Z0-9.-]+)(:[0-9]{1,5})?(/[a-zA-Z0-9._~/%+-]*)?$') &&
+             // Block link-local cloud metadata, unspecified addresses, and obfuscated numeric IP forms
+             !url.lower().matches('^https?://(0\\.0\\.0\\.0|169\\.254\\.|\\[::\\]|metadata\\.google\\.internal|metadata\\.goog|metadata(/|:|$)).*$') &&
+             !url.lower().matches('^https?://([0-9]+(/|:|$)|0x[0-9a-f]+|0[0-7]+\\.).*$') &&
+             !url.lower().matches('^https?://.*(::ffff:169\\.254\\.|::ffff:a9fe:|::ffff:0\\.0\\.0\\.0).*$') &&
+             !url.lower().matches('^https?://\\[(0+(:0+)*|0*::0*)\\](/|:|$).*$') &&
+             !url.lower().matches('^https?://\\[fe[89ab][0-9a-f]:.*$');
     }
 
     function isWithinListLimit() {
-      return request.query.limit == null || (request.query.limit >= 1 && request.query.limit <= 100);
+      return request.query.limit != null && request.query.limit >= 1 && request.query.limit <= 100;
     }
 
     function incoming() {

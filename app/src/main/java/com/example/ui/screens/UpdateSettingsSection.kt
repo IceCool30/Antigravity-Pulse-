@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -48,6 +49,19 @@ import com.example.updater.UpdateInstaller
 import kotlinx.coroutines.launch
 import java.io.File
 
+private const val AUTO_UPDATE_CHECK_TTL_MS = 15 * 60 * 1000L
+
+private object UpdateSettingsAutoCheckCache {
+    @Volatile
+    var lastSuccessElapsedMs: Long = 0L
+
+    @Volatile
+    var lastRelease: LatestRelease? = null
+
+    @Volatile
+    var lastSource: String? = null
+}
+
 /**
  * Compose Material3 "App Updates" settings section: current version, manual GitHub Releases
  * check with accurate checking/error diagnostics, release notes & APK size disclosure,
@@ -67,10 +81,21 @@ internal fun UpdateSettingsSection(
     val activeTheme = LocalAppearanceSettings.current
 
     val cachedAvailable by UpdateChecker.latestAvailableRelease.collectAsStateWithLifecycle()
-    var release by remember { mutableStateOf(cachedAvailable) }
-    var releaseSource by remember { mutableStateOf<String?>(null) }
-    var isChecking by remember { mutableStateOf(true) }
-    var hasCompletedCheck by remember { mutableStateOf(false) }
+    val hasFreshAutoCache = remember {
+        val lastAt = UpdateSettingsAutoCheckCache.lastSuccessElapsedMs
+        lastAt > 0L && (SystemClock.elapsedRealtime() - lastAt) < AUTO_UPDATE_CHECK_TTL_MS &&
+            UpdateSettingsAutoCheckCache.lastRelease != null
+    }
+    var release by remember {
+        mutableStateOf(
+            if (hasFreshAutoCache) UpdateSettingsAutoCheckCache.lastRelease else cachedAvailable
+        )
+    }
+    var releaseSource by remember {
+        mutableStateOf(if (hasFreshAutoCache) UpdateSettingsAutoCheckCache.lastSource else null)
+    }
+    var isChecking by remember { mutableStateOf(!hasFreshAutoCache) }
+    var hasCompletedCheck by remember { mutableStateOf(hasFreshAutoCache) }
     var checkError by remember { mutableStateOf<String?>(null) }
     var installHint by remember { mutableStateOf<String?>(null) }
 
@@ -84,6 +109,9 @@ internal fun UpdateSettingsSection(
             is UpdateCheckResult.Success -> {
                 release = result.release
                 releaseSource = result.source
+                UpdateSettingsAutoCheckCache.lastRelease = result.release
+                UpdateSettingsAutoCheckCache.lastSource = result.source
+                UpdateSettingsAutoCheckCache.lastSuccessElapsedMs = SystemClock.elapsedRealtime()
                 checkError = null
             }
             is UpdateCheckResult.Error -> {
@@ -95,10 +123,18 @@ internal fun UpdateSettingsSection(
     }
 
     LaunchedEffect(Unit) {
-        runUpdateCheck()
+        val lastAt = UpdateSettingsAutoCheckCache.lastSuccessElapsedMs
+        val isFresh = lastAt > 0L &&
+            (SystemClock.elapsedRealtime() - lastAt) < AUTO_UPDATE_CHECK_TTL_MS &&
+            UpdateSettingsAutoCheckCache.lastRelease != null
+        if (!isFresh) {
+            runUpdateCheck()
+        }
     }
 
-    val isNewerRelease = release != null && UpdateChecker.isNewer(release!!.tagName, BuildConfig.VERSION_NAME)
+    val isNewerRelease = remember(release?.tagName) {
+        release?.let { UpdateChecker.isNewer(it.tagName, BuildConfig.VERSION_NAME) } == true
+    }
 
     fun launchInstall(apkFile: File) {
         if (!UpdateInstaller.canRequestPackageInstalls(context)) {

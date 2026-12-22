@@ -1,5 +1,6 @@
 package com.example.updater
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -11,9 +12,8 @@ import java.io.File
 
 /**
  * Handles the Android package-install hand-off for the verified self-update APK:
- * one-tap [Intent.ACTION_VIEW] install when the user has granted the
- * "Install unknown apps" permission, otherwise a deep link into the system
- * unknown-sources settings so the user can grant it and retry.
+ * re-verifies canonical cache containment + APK package/version/signature before exposing
+ * a FileProvider URI, and safely deep-links into system unknown-sources settings on API 26+.
  */
 object UpdateInstaller {
 
@@ -28,14 +28,38 @@ object UpdateInstaller {
     /**
      * Builds the [Intent.ACTION_VIEW] install intent for the verified APK file using
      * [Intent.setDataAndType] (never calling `type = ...` after setting `data`, which clears `data`).
+     * Re-verifies canonical containment in `cacheDir/update/` and APK package/signature integrity.
      */
     fun buildInstallIntent(context: Context, apkFile: File): Intent? {
         if (!apkFile.exists() || apkFile.length() <= 0L) return null
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${BuildConfig.APPLICATION_ID}.fileprovider",
-            apkFile
-        )
+        val canonicalUpdateDir = try {
+            File(context.cacheDir, "update").canonicalFile
+        } catch (_: Exception) {
+            return null
+        }
+        val canonicalApk = try {
+            apkFile.canonicalFile
+        } catch (_: Exception) {
+            return null
+        }
+        if (canonicalApk.parentFile != canonicalUpdateDir) return null
+
+        // Re-verify packageName, versionCode, and signing certificate before handing to installer
+        if (UpdateDownloader.verifyDownloadedApk(context, canonicalApk) != null) {
+            return null
+        }
+
+        val uri = try {
+            FileProvider.getUriForFile(
+                context,
+                "${BuildConfig.APPLICATION_ID}.fileprovider",
+                canonicalApk
+            )
+        } catch (_: IllegalArgumentException) {
+            return null
+        } catch (_: Exception) {
+            return null
+        }
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, APK_MIME_TYPE)
             addFlags(
@@ -44,14 +68,19 @@ object UpdateInstaller {
         }
     }
 
-    /** Deep-links the user into the Android "Install unknown apps" settings screen. */
+    /** Deep-links the user into the Android "Install unknown apps" settings screen (API 26+). */
     fun launchUnknownSourcesSettings(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val intent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.fromParts("package", context.packageName, null)
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(intent)
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+        } catch (_: Exception) {
+        }
     }
 }

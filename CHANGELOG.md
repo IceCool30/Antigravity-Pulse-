@@ -4,6 +4,29 @@ All notable changes to **Antigravity Pulse** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.8] - 2026-12-22
+
+### Security
+- **Hardened Self-Updater (`UpdateChecker`, `UpdateDownloader`, `UpdateInstaller`)**:
+  - Pinned repository path prefixes per trusted update host, strictly validated release tag names against path traversal, preferred GitHub Release `SHA256SUMS.txt` verification, and added APK package name, anti-downgrade `versionCode`, and signing certificate SHA-256 verification before install.
+- **Release Hardening & App Check Isolation**:
+  - Moved `firebase-appcheck-debug` to `debugImplementation` with clean debug/release source sets and enabled R8 minification + resource shrinking with explicit ProGuard keep rules.
+  - Hardened `network_security_config.xml` and backup/data-extraction rules (`file` and `external` exclusions).
+- **WebView & Bridge Hardening (`WebViewSecurityPolicy`)**:
+  - Disabled third-party cookies in Pulse Browser, switched workspace notification bridges to per-WebView `SecureRandom` nonces injected post-commit with top-level `sourceId` origin checks, removed multi-tenant suffixes from download cookie forwarding (HTTPS-only + download confirmation), and blocked obfuscated IPv4/IPv6 SSRF & `userInfo` bypasses.
+  - Guarded T3 Code popups with `isUserGesture` and added popup `onRenderProcessGone` crash handling.
+- **Biometric Lock & Encrypted Pairing Tokens**:
+  - Removed the unconditional Biometric Lock bypass button, suppressed child dialogs and obscured focus while locked, armed background re-lock in `onPause`, encrypted stored pairing tokens at rest with Android Keystore AES-256-GCM (`TokenCryptoHelper`), and masked token input.
+- **Hardened Cloud Rules (`firestore.rules`)**:
+  - Required bounded list queries (`limit <= 100`) and closed obfuscated IP/port URL bypasses.
+
+### Fixed & Optimized
+- **Desktop ↔ Android QR Pairing End-to-End**: Passed decrypted bridge tokens securely via URL fragment on load without saving them to history or notifications, wired the previously ignored `keepAlivePinned` switch, and added single-host deletion locally and in Cloud Sync.
+- **Fixed Cloud Sync Re-Sign-In After Sign-Out**: Resolved `FirebaseFirestore` dynamically across cache clears with single-owner cache cleanup and eliminated write-after-read TOCTOU failures.
+- **Memory, Stability & Battery**:
+  - Added LRU `onTrimMemory` eviction and a 6-tab live WebView cap in Pulse Browser, lowered hidden WebView priority to `RENDERER_PRIORITY_BOUND`, fixed `WebViewClient` Activity leaks and `clearSensitiveBrowsingData` recycled-bitmap crashes, fixed CameraX disposal races and paused camera analysis during QR confirmation, and hardened `WorkspaceKeepAliveService` (`START_NOT_STICKY`, reactive notification updates, Android 12+/15+ FGS compliance).
+  - Precomputed cached `ResolvedAppearancePalette` (eliminating per-frame HSL searches), rewrote `frostedGlass` with `drawWithCache`, deferred floating-panel drag offsets, cleaned Lag Booster into a reversible stylesheet, and removed forced-layout DOM polling.
+
 ## [1.2.7] - 2026-11-25
 
 ### Fixed

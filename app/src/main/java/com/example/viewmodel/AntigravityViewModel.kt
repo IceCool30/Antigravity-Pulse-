@@ -8,6 +8,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.cloud.CloudCopilotPrompt
 import com.example.data.cloud.CloudServerProfile
 import com.example.data.cloud.CloudSyncRepository
+import com.example.data.cloud.firestoreSessionEpoch
 import com.example.data.local.AntigravityDao
 import com.example.data.local.ServerProfileEntity
 import com.example.data.remote.AiStudioPinnedWebViewManager
@@ -15,16 +16,20 @@ import com.example.data.remote.BridgeConnectionState
 import com.example.data.remote.BridgeTelemetry
 import com.example.data.remote.RetainedWebViewManager
 import com.example.data.remote.T3CodePinnedWebViewManager
+import com.example.security.TokenCryptoHelper
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface CloudUiState<out T> {
@@ -97,13 +102,9 @@ class AntigravityViewModel(
     ) {
         viewModelScope.launch {
             val rawUrl = endpointUrl.trim()
-            if (!RetainedWebViewManager.isSafeHttpUrl(rawUrl)) {
-                _statusBanner.value = "Only https:// or http:// URLs are allowed."
-                return@launch
-            }
             val cleanUrl = RetainedWebViewManager.stripSensitiveUrlCredentials(rawUrl).take(300)
             if (!RetainedWebViewManager.isSafeHttpUrl(cleanUrl)) {
-                _statusBanner.value = "Invalid or unsafe host URL."
+                _statusBanner.value = "Only safe https:// or http:// URLs are allowed."
                 return@launch
             }
             val validMode = if (connectionMode in listOf("HYBRID_BRIDGE", "DIRECT_TUNNEL", "PAIRING_TOKEN")) {
@@ -113,24 +114,59 @@ class AntigravityViewModel(
             }
             val cleanName = name.trim().take(80).ifBlank { "Antigravity Remote" }
             val entityId = existingId ?: nextUniqueId("srv")
+            val trimmedToken = authToken.trim().take(512)
+            val encryptedToken = if (trimmedToken.isNotEmpty()) {
+                TokenCryptoHelper.encrypt(trimmedToken)
+            } else {
+                ""
+            }
             val entity = ServerProfileEntity(
                 id = entityId,
                 name = cleanName,
                 endpointUrl = cleanUrl,
                 connectionMode = validMode,
-                authToken = authToken.trim().take(512),
+                authToken = encryptedToken,
                 keepAlivePinned = keepAlivePinned,
                 lastLatencyMs = 0,
                 isSelected = true
             )
-            dao.upsertServerProfile(entity)
-            dao.selectServerProfile(entityId)
+            dao.upsertAndSelectServerProfile(entity)
             _bridgeTelemetry.value = _bridgeTelemetry.value.copy(
                 state = BridgeConnectionState.CONNECTED_HTTP_BRIDGE,
                 activeEndpoint = cleanUrl,
                 lastBridgeEvent = "Saved $cleanName"
             )
             _statusBanner.value = "Connected to $cleanName"
+        }
+    }
+
+    fun deleteServerProfile(profileId: String) {
+        viewModelScope.launch {
+            val existing = dao.getAllServerProfilesOnce().firstOrNull { it.id == profileId }
+            dao.deleteServerProfile(profileId)
+            val remaining = dao.getAllServerProfilesOnce()
+            if (existing?.isSelected == true) {
+                val next = remaining.firstOrNull()
+                if (next != null) {
+                    dao.selectServerProfile(next.id)
+                    _bridgeTelemetry.value = _bridgeTelemetry.value.copy(
+                        state = BridgeConnectionState.CONNECTED_HTTP_BRIDGE,
+                        activeEndpoint = next.endpointUrl.trim(),
+                        latencyMs = next.lastLatencyMs,
+                        lastBridgeEvent = "Removed ${existing.name}; switched to ${next.name}"
+                    )
+                } else {
+                    _bridgeTelemetry.value = BridgeTelemetry(
+                        domLagBoosterEnabled = _bridgeTelemetry.value.domLagBoosterEnabled,
+                        autoReconnectEnabled = _bridgeTelemetry.value.autoReconnectEnabled
+                    )
+                }
+            }
+            _statusBanner.value = if (existing != null) {
+                "Removed saved host '${existing.name}'"
+            } else {
+                "Removed saved host"
+            }
         }
     }
 
@@ -190,8 +226,10 @@ class AntigravityViewModel(
 
 /**
  * Auth-gated ViewModel instantiated ONLY when `currentUser != null` and keyed by `currentUserId`.
- * Ensures Firestore snapshot listeners are never attached while unauthenticated.
+ * Re-subscribes cleanly whenever [firestoreSessionEpoch] increments after cache termination so
+ * signing out and back in never attaches to a terminated Firestore client.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class AuthenticatedCloudSyncViewModel(
     private val cloudRepo: CloudSyncRepository,
     private val dao: AntigravityDao,
@@ -199,17 +237,20 @@ class AuthenticatedCloudSyncViewModel(
 ) : ViewModel() {
 
     val cloudProfilesState: StateFlow<CloudUiState<List<CloudServerProfile>>> =
-        cloudRepo.observeCloudServerProfiles(currentUserId)
-            .map<List<CloudServerProfile>, CloudUiState<List<CloudServerProfile>>> {
-                CloudUiState.Success(it)
-            }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                emit(CloudUiState.Error(rootError.message ?: "Failed to observe cloud profiles"))
+        firestoreSessionEpoch
+            .flatMapLatest {
+                cloudRepo.observeCloudServerProfiles(currentUserId)
+                    .map<List<CloudServerProfile>, CloudUiState<List<CloudServerProfile>>> {
+                        CloudUiState.Success(it)
+                    }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val rootError = firestoreError ?: error
+                        emit(CloudUiState.Error(rootError.message ?: "Failed to observe cloud profiles"))
+                    }
             }
             .stateIn(
                 scope = viewModelScope,
@@ -218,17 +259,20 @@ class AuthenticatedCloudSyncViewModel(
             )
 
     val cloudPromptsState: StateFlow<CloudUiState<List<CloudCopilotPrompt>>> =
-        cloudRepo.observeCloudCopilotPrompts(currentUserId)
-            .map<List<CloudCopilotPrompt>, CloudUiState<List<CloudCopilotPrompt>>> {
-                CloudUiState.Success(it)
-            }
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                emit(CloudUiState.Error(rootError.message ?: "Failed to observe saved prompts"))
+        firestoreSessionEpoch
+            .flatMapLatest {
+                cloudRepo.observeCloudCopilotPrompts(currentUserId)
+                    .map<List<CloudCopilotPrompt>, CloudUiState<List<CloudCopilotPrompt>>> {
+                        CloudUiState.Success(it)
+                    }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val rootError = firestoreError ?: error
+                        emit(CloudUiState.Error(rootError.message ?: "Failed to observe saved prompts"))
+                    }
             }
             .stateIn(
                 scope = viewModelScope,
@@ -243,33 +287,49 @@ class AuthenticatedCloudSyncViewModel(
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
     fun syncAllLocalDataToCloud() {
+        if (_isSyncing.value) return
+        _isSyncing.value = true
+        _syncMessage.value = null
+
         viewModelScope.launch {
-            _isSyncing.value = true
-            _syncMessage.value = null
-            val localProfiles = dao.getAllServerProfilesOnce()
-
-            var failureMessage: String? = null
-            for (profile in localProfiles) {
-                val res = cloudRepo.syncServerProfileToCloud(
-                    profileId = profile.id,
-                    name = profile.name,
-                    endpointUrl = profile.endpointUrl,
-                    connectionMode = profile.connectionMode,
-                    keepAlivePinned = profile.keepAlivePinned,
-                    lastLatencyMs = profile.lastLatencyMs
-                )
-                if (res.isFailure) {
-                    failureMessage = res.exceptionOrNull()?.localizedMessage ?: "Failed to sync host"
+            try {
+                val localProfiles = dao.getAllServerProfilesOnce()
+                if (localProfiles.isEmpty()) {
+                    _syncMessage.value =
+                        "No local remote hosts yet — scan a QR code or paste a Remote URL first, then tap Backup."
+                    return@launch
                 }
+
+                var successCount = 0
+                val failures = mutableListOf<String>()
+                for (profile in localProfiles) {
+                    val res = cloudRepo.syncServerProfileToCloud(
+                        profileId = profile.id,
+                        name = profile.name,
+                        endpointUrl = profile.endpointUrl,
+                        connectionMode = profile.connectionMode,
+                        keepAlivePinned = profile.keepAlivePinned,
+                        lastLatencyMs = profile.lastLatencyMs
+                    )
+                    if (res.isSuccess) {
+                        successCount += 1
+                    } else {
+                        val detail = res.exceptionOrNull()?.localizedMessage ?: "Sync error"
+                        failures += "${profile.name}: $detail"
+                    }
+                }
+
+                _syncMessage.value = when {
+                    failures.isEmpty() ->
+                        "Backed up $successCount host(s) securely to Cloud Sync (workstation tokens kept local)"
+                    successCount == 0 ->
+                        "Failed to sync ${failures.size} host(s): ${failures.take(2).joinToString("; ")}"
+                    else ->
+                        "Synced $successCount/${localProfiles.size} host(s); ${failures.size} failed (${failures.first()})"
+                }
+            } finally {
+                _isSyncing.value = false
             }
-
-            _isSyncing.value = false
-            _syncMessage.value = failureMessage
-                ?: if (localProfiles.isEmpty()) {
-                    "No local remote hosts yet — scan a QR code or paste a Remote URL first, then tap Backup."
-                } else {
-                    "Backed up ${localProfiles.size} host(s) securely to Cloud Sync (workstation tokens kept local)"
-                }
         }
     }
 
@@ -295,9 +355,19 @@ class AuthenticatedCloudSyncViewModel(
                 )
             }
             if (entities.isNotEmpty()) {
-                dao.upsertServerProfiles(entities)
+                dao.restoreCloudProfiles(entities)
                 _syncMessage.value = "Restored ${entities.size} cloud host(s) to this device"
             }
+        }
+    }
+
+    fun deleteCloudServerProfile(profileId: String) {
+        viewModelScope.launch {
+            val res = cloudRepo.deleteCloudServerProfile(profileId)
+            _syncMessage.value = res.fold(
+                onSuccess = { "Deleted host from Cloud Sync" },
+                onFailure = { "Failed to delete cloud host: ${it.localizedMessage ?: "unknown error"}" }
+            )
         }
     }
 
@@ -305,15 +375,16 @@ class AuthenticatedCloudSyncViewModel(
         title: String,
         promptText: String,
         rolePersona: String,
-        preferredModel: String
+        preferredModel: String = "default"
     ) {
         viewModelScope.launch {
+            val promptId = "prompt_${UUID.randomUUID().toString().replace("-", "")}"
             val res = cloudRepo.saveCopilotPromptToCloud(
-                promptId = "prompt_${System.currentTimeMillis()}",
+                promptId = promptId,
                 title = title,
                 promptText = promptText,
                 rolePersona = rolePersona,
-                preferredModel = preferredModel
+                preferredModel = preferredModel.trim().ifBlank { "default" }
             )
             _syncMessage.value = res.fold(
                 onSuccess = { "Saved prompt '$title' to Cloud Sync" },
@@ -324,7 +395,11 @@ class AuthenticatedCloudSyncViewModel(
 
     fun deleteCloudPrompt(promptId: String) {
         viewModelScope.launch {
-            cloudRepo.deleteCloudCopilotPrompt(promptId)
+            val res = cloudRepo.deleteCloudCopilotPrompt(promptId)
+            _syncMessage.value = res.fold(
+                onSuccess = { "Deleted prompt from Cloud Sync" },
+                onFailure = { "Failed to delete cloud prompt: ${it.localizedMessage ?: "unknown error"}" }
+            )
         }
     }
 

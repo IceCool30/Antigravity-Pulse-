@@ -18,18 +18,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
  * Play-policy compliant `dataSync` Foreground Service that elevates process priority while
- * multiple developer WebView workspaces are pinned in RAM, runs a lightweight 45-second
- * JS timer & WebSocket heartbeat loop, and handles Android 15+ FGS timeouts cleanly.
+ * developer WebView workspaces are pinned in RAM, runs a lightweight 45-second background
+ * JS timer & WebSocket heartbeat loop, reactively updates its notification only when pinned
+ * workspace topology changes, and handles Android 15+ FGS timeouts cleanly without restart loops.
  */
 class WorkspaceKeepAliveService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var heartbeatJob: Job? = null
+    private var topologyObserverJob: Job? = null
+    private var lastNotifiedState: Pair<Int, String>? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -41,21 +46,30 @@ class WorkspaceKeepAliveService : Service() {
         }
 
         userPausedKeepAlive = false
-        val started = promoteToForeground()
-        if (!started) {
-            WorkspaceMemoryKeepAliveCoordinator.setKeepAliveServiceRunning(false)
-            stopSelf(startId)
+        WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
+        val pinnedCount = WorkspaceMemoryKeepAliveCoordinator.pinnedCount.value
+        val summary = WorkspaceMemoryKeepAliveCoordinator.buildActiveSummaryText()
+
+        // Always satisfy startForeground() first so Android 12+ never throws
+        // ForegroundServiceDidNotStartInTimeException when started via startForegroundService.
+        val started = promoteToForeground(pinnedCount, summary)
+        if (!started || pinnedCount <= 0) {
+            stopKeepAliveCleanly(startId)
             return START_NOT_STICKY
         }
 
+        lastNotifiedState = pinnedCount to summary
         WorkspaceMemoryKeepAliveCoordinator.setKeepAliveServiceRunning(true)
+        ensureTopologyObserverRunning()
         ensureHeartbeatLoopRunning()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ (API 35+) enforces a 6-hour dataSync FGS budget.
-        // Snapshot all WebView state bundles and stop gracefully so the OS never throws RemoteServiceException.
+        // Mark budget exhausted so the Compose observer does not immediately restart in a loop,
+        // snapshot all WebView state bundles, and stop gracefully.
+        fgsTimeoutExhausted = true
         WorkspaceMemoryKeepAliveCoordinator.saveAllStateBackups()
         stopKeepAliveCleanly(startId)
     }
@@ -63,6 +77,8 @@ class WorkspaceKeepAliveService : Service() {
     override fun onDestroy() {
         heartbeatJob?.cancel()
         heartbeatJob = null
+        topologyObserverJob?.cancel()
+        topologyObserverJob = null
         serviceScope.cancel()
         WorkspaceMemoryKeepAliveCoordinator.setKeepAliveServiceRunning(false)
         super.onDestroy()
@@ -71,6 +87,8 @@ class WorkspaceKeepAliveService : Service() {
     private fun stopKeepAliveCleanly(startId: Int? = null) {
         heartbeatJob?.cancel()
         heartbeatJob = null
+        topologyObserverJob?.cancel()
+        topologyObserverJob = null
         WorkspaceMemoryKeepAliveCoordinator.setKeepAliveServiceRunning(false)
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -83,8 +101,8 @@ class WorkspaceKeepAliveService : Service() {
         }
     }
 
-    private fun promoteToForeground(): Boolean {
-        val notification = buildCurrentNotification()
+    private fun promoteToForeground(pinnedCount: Int, summary: String): Boolean {
+        val notification = buildNotification(pinnedCount, summary)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else {
@@ -107,7 +125,7 @@ class WorkspaceKeepAliveService : Service() {
         }
     }
 
-    private fun buildCurrentNotification(): android.app.Notification {
+    private fun buildNotification(pinnedCount: Int, summary: String): android.app.Notification {
         val stopIntent = Intent(this, WorkspaceKeepAliveService::class.java).apply {
             action = ACTION_STOP
         }
@@ -117,9 +135,6 @@ class WorkspaceKeepAliveService : Service() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
-        val pinnedCount = WorkspaceMemoryKeepAliveCoordinator.pinnedCount.value
-        val summary = WorkspaceMemoryKeepAliveCoordinator.buildActiveSummaryText()
         return PulseNotificationManager.buildKeepAliveNotification(
             context = this,
             pinnedCount = pinnedCount,
@@ -128,11 +143,32 @@ class WorkspaceKeepAliveService : Service() {
         )
     }
 
-    private fun ensureHeartbeatLoopRunning() {
-        if (heartbeatJob?.isActive == true) {
-            refreshNotificationQuietly()
-            return
+    private fun ensureTopologyObserverRunning() {
+        if (topologyObserverJob?.isActive == true) return
+        topologyObserverJob = serviceScope.launch {
+            WorkspaceMemoryKeepAliveCoordinator.workspaceStatuses
+                .map { statuses ->
+                    val count = statuses.count { it.isPinnedInRam }
+                    val summary = WorkspaceMemoryKeepAliveCoordinator.buildActiveSummaryText(statuses)
+                    count to summary
+                }
+                .distinctUntilChanged()
+                .collect { (pinnedCount, summary) ->
+                    if (pinnedCount <= 0) {
+                        stopKeepAliveCleanly()
+                        return@collect
+                    }
+                    val nextState = pinnedCount to summary
+                    if (nextState != lastNotifiedState) {
+                        lastNotifiedState = nextState
+                        updateNotificationQuietly(pinnedCount, summary)
+                    }
+                }
         }
+    }
+
+    private fun ensureHeartbeatLoopRunning() {
+        if (heartbeatJob?.isActive == true) return
         heartbeatJob = serviceScope.launch {
             while (isActive) {
                 delay(HEARTBEAT_INTERVAL_MS)
@@ -141,17 +177,16 @@ class WorkspaceKeepAliveService : Service() {
                 if (!PulseNotificationManager.isAppInForeground) {
                     WorkspaceMemoryKeepAliveCoordinator.runKeepAliveHeartbeatAll()
                 }
-                refreshNotificationQuietly()
             }
         }
     }
 
-    private fun refreshNotificationQuietly() {
+    private fun updateNotificationQuietly(pinnedCount: Int, summary: String) {
         try {
             if (PulseNotificationManager.hasNotificationPermission(this)) {
                 NotificationManagerCompat.from(this).notify(
                     PulseNotificationManager.KEEP_ALIVE_NOTIFICATION_ID,
-                    buildCurrentNotification()
+                    buildNotification(pinnedCount, summary)
                 )
             }
         } catch (_: SecurityException) {
@@ -169,8 +204,17 @@ class WorkspaceKeepAliveService : Service() {
         var userPausedKeepAlive: Boolean = false
             internal set
 
+        @Volatile
+        var fgsTimeoutExhausted: Boolean = false
+            internal set
+
+        fun clearTimeoutExhausted() {
+            fgsTimeoutExhausted = false
+        }
+
         fun startOrUpdate(context: Context): Boolean {
             userPausedKeepAlive = false
+            fgsTimeoutExhausted = false
             val appContext = context.applicationContext
             val intent = Intent(appContext, WorkspaceKeepAliveService::class.java).apply {
                 action = ACTION_START_OR_UPDATE

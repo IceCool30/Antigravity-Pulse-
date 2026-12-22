@@ -407,7 +407,7 @@ fun AppearanceSettingsSheet(
                 }
 
                 // SECTION 2: Memory & Keep-Alive (1+ Hour Multi-Workspace Retention + Smooth UI Motion)
-                item(key = "section_memory_keep_alive_$permissionsRefreshTick") {
+                item(key = "section_memory_keep_alive") {
                     SettingsKeepAliveSection(
                         settings = settings,
                         permissionsRefreshTick = permissionsRefreshTick,
@@ -576,7 +576,7 @@ fun AppearanceSettingsSheet(
                 }
 
                 // SECTION 4: Compact Device Permissions Status List
-                item(key = "device_permissions_$permissionsRefreshTick") {
+                item(key = "device_permissions") {
                     SettingsPermissionsSection(
                         permissionsRefreshTick = permissionsRefreshTick,
                         surface = surface,

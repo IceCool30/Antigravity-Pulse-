@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 data class BrowserQuickLink(
@@ -64,17 +66,23 @@ val ConnectedAppBrowserLinks: List<BrowserQuickLink> = listOf(
  * across Google AI Studio, Gemini, GitHub, Vercel, Supabase, and any custom URL or preview host.
  */
 object PulseBrowserManager {
+    const val MAX_LIVE_WEBVIEWS = 6
+
     private val tabCounter = AtomicInteger(1)
 
     @SuppressLint("StaticFieldLeak")
-    private val tabWebViews = mutableMapOf<String, WebView>()
-    private val tabDefaultUserAgents = mutableMapOf<String, String>()
-    private val tabLastGoodUrls = mutableMapOf<String, String>()
-    private val tabMainFrameFailed = mutableMapOf<String, Boolean>()
-    private val tabStateBackups = mutableMapOf<String, WebViewStateBackup>()
-    private val tabPendingRestoreScroll = mutableMapOf<String, Pair<Int, Int>>()
+    private val tabWebViews = ConcurrentHashMap<String, WebView>()
+    private val tabDefaultUserAgents = ConcurrentHashMap<String, String>()
+    private val tabLastGoodUrls = ConcurrentHashMap<String, String>()
+    private val tabMainFrameFailed = ConcurrentHashMap<String, Boolean>()
+    private val tabStateBackups = ConcurrentHashMap<String, WebViewStateBackup>()
+    private val tabPendingRestoreScroll = ConcurrentHashMap<String, Pair<Int, Int>>()
+    private val tabLastAccessedAt = ConcurrentHashMap<String, Long>()
     private var pinnedSinceElapsedMs: Long = 0L
     private var domLagBoosterActive: Boolean = true
+
+    @Volatile
+    private var pageEventCallback: ((String) -> Unit)? = null
 
     private val initialTab = PulseBrowserTabState(id = "tab_1")
 
@@ -121,6 +129,7 @@ object PulseBrowserManager {
         )
         _tabs.value = _tabs.value + newTab
         _activeTabId.value = id
+        tabLastAccessedAt[id] = SystemClock.elapsedRealtime()
         syncActiveTabCanGoBack()
         if (resolved.isNotBlank()) {
             tabLastGoodUrls[id] = resolved
@@ -131,6 +140,7 @@ object PulseBrowserManager {
     fun selectTab(tabId: String) {
         if (_tabs.value.any { it.id == tabId }) {
             _activeTabId.value = tabId
+            tabLastAccessedAt[tabId] = SystemClock.elapsedRealtime()
             syncActiveTabCanGoBack()
         }
     }
@@ -163,6 +173,7 @@ object PulseBrowserManager {
         tabMainFrameFailed.remove(tabId)
         tabStateBackups.remove(tabId)
         tabPendingRestoreScroll.remove(tabId)
+        tabLastAccessedAt.remove(tabId)
         if (tabWebViews.isEmpty()) {
             pinnedSinceElapsedMs = 0L
         }
@@ -179,6 +190,65 @@ object PulseBrowserManager {
         WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
     }
 
+    /**
+     * Hibernates a single inactive tab by saving its [WebViewStateBackup] and releasing its
+     * live [WebView] while keeping the tab entry in `_tabs` so switching back restores it seamlessly.
+     */
+    private fun hibernateTabWebView(tabId: String) {
+        val wv = tabWebViews.remove(tabId) ?: return
+        tabDefaultUserAgents.remove(tabId)
+        if (tabWebViews.isEmpty()) {
+            pinnedSinceElapsedMs = 0L
+        }
+        WebViewOfflineCacheHelper.runOnMainThread {
+            try {
+                WebViewOfflineCacheHelper.captureStateBackup(wv)?.let { tabStateBackups[tabId] = it }
+                wv.stopLoading()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            } catch (_: Exception) {
+            }
+        }
+        updateTab(tabId) { it.copy(rendererGeneration = it.rendererGeneration + 1) }
+        WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
+    }
+
+    /**
+     * Caps live RAM-pinned browser WebViews to [maxLive] by hibernating the least-recently-used
+     * inactive tabs (never evicting the active tab).
+     */
+    fun hibernateOldestInactiveTabs(maxLive: Int = MAX_LIVE_WEBVIEWS) {
+        val targetCap = maxLive.coerceAtLeast(1)
+        if (tabWebViews.size <= targetCap) return
+        val activeId = _activeTabId.value
+        val candidates = tabWebViews.keys
+            .filter { it != activeId }
+            .sortedBy { tabLastAccessedAt[it] ?: 0L }
+        val evictCount = (tabWebViews.size - targetCap).coerceAtLeast(0)
+        candidates.take(evictCount).forEach { id ->
+            hibernateTabWebView(id)
+        }
+    }
+
+    fun clearAllCachedSnapshots() {
+        val current = _tabs.value
+        if (current.any { it.continuityState.cachedSnapshot != null }) {
+            _tabs.value = current.map { tab ->
+                if (tab.continuityState.cachedSnapshot != null) {
+                    tab.copy(continuityState = tab.continuityState.copy(cachedSnapshot = null))
+                } else {
+                    tab
+                }
+            }
+        }
+    }
+
+    fun isAnyTabVisibleInForeground(): Boolean =
+        tabWebViews.values.any { it.visibility == View.VISIBLE }
+
+    fun lastAccessedElapsedMs(): Long =
+        tabLastAccessedAt.values.maxOrNull() ?: 0L
+
     private fun updateTab(tabId: String, transform: (PulseBrowserTabState) -> PulseBrowserTabState) {
         _tabs.value = _tabs.value.map { tab ->
             if (tab.id == tabId) transform(tab) else tab
@@ -191,6 +261,7 @@ object PulseBrowserManager {
         val targetId = activeTab().id
         tabLastGoodUrls[targetId] = resolved
         tabMainFrameFailed[targetId] = false
+        tabLastAccessedAt[targetId] = SystemClock.elapsedRealtime()
         updateTab(targetId) {
             it.copy(
                 url = resolved,
@@ -200,7 +271,9 @@ object PulseBrowserManager {
         }
         tabWebViews[targetId]?.let { wv ->
             WebViewOfflineCacheHelper.runOnMainThread {
-                wv.loadUrl(resolved)
+                if (tabWebViews[targetId] === wv) {
+                    wv.loadUrl(resolved)
+                }
             }
         }
         return resolved
@@ -234,6 +307,7 @@ object PulseBrowserManager {
         val tab = activeTab()
         val wv = tabWebViews[tab.id] ?: return
         WebViewOfflineCacheHelper.runOnMainThread {
+            if (tabWebViews[tab.id] !== wv) return@runOnMainThread
             val live = wv.url
             if (!live.isNullOrBlank() && RetainedWebViewManager.isSafeHttpUrl(live)) {
                 wv.reload()
@@ -250,6 +324,7 @@ object PulseBrowserManager {
             ?: tab.url.takeIf { RetainedWebViewManager.isSafeHttpUrl(it) }
             ?: return
         WebViewOfflineCacheHelper.runOnMainThread {
+            if (tabWebViews[tab.id] !== wv) return@runOnMainThread
             WebViewOfflineCacheHelper.applyCacheMode(wv, isOnline = true)
             val prev = tab.continuityState
             val snap = if (!prev.hadMainFrameError) {
@@ -292,6 +367,7 @@ object PulseBrowserManager {
         updateTab(tab.id) { it.copy(isDesktopMode = enabled) }
         val wv = tabWebViews[tab.id] ?: return
         WebViewOfflineCacheHelper.runOnMainThread {
+            if (tabWebViews[tab.id] !== wv) return@runOnMainThread
             applyViewportAndUserAgent(tab.id, wv, desktopMode = enabled)
             val reloadUrl = wv.url?.takeIf { RetainedWebViewManager.isSafeHttpUrl(it) } ?: tab.url
             if (RetainedWebViewManager.isSafeHttpUrl(reloadUrl)) {
@@ -335,7 +411,7 @@ object PulseBrowserManager {
         val target = view ?: return
         if (tabMainFrameFailed[tabId] == true) return
         WebViewOfflineCacheHelper.runOnMainThread(delayMs = 1200L) {
-            if (tabMainFrameFailed[tabId] == true) return@runOnMainThread
+            if (tabWebViews[tabId] !== target || tabMainFrameFailed[tabId] == true) return@runOnMainThread
             val captured = WebViewOfflineCacheHelper.captureVisibleSnapshotThrottled(target)
             if (captured != null) {
                 updateTab(tabId) {
@@ -355,6 +431,7 @@ object PulseBrowserManager {
                 }
             } else {
                 WebViewOfflineCacheHelper.runOnMainThread {
+                    if (tabWebViews[tab.id] !== wv) return@runOnMainThread
                     val fresh = WebViewOfflineCacheHelper.captureWebViewSnapshot(wv)
                     updateTab(tab.id) { current ->
                         val prev = current.continuityState
@@ -395,6 +472,7 @@ object PulseBrowserManager {
                         ?: tab.url.takeIf { RetainedWebViewManager.isSafeHttpUrl(it) }
                     if (targetUrl != null) {
                         WebViewOfflineCacheHelper.runOnMainThread {
+                            if (tabWebViews[tab.id] !== wv) return@runOnMainThread
                             val snap = if (!prev.hadMainFrameError) {
                                 WebViewOfflineCacheHelper.captureWebViewSnapshot(wv) ?: prev.cachedSnapshot
                             } else {
@@ -411,20 +489,29 @@ object PulseBrowserManager {
                                     )
                                 )
                             }
-                            tabMainFrameFailed[tab.id] = false
-                            wv.loadUrl(targetUrl)
+                            WebViewOfflineCacheHelper.runOnMainThread(delayMs = 650L) {
+                                if (tabWebViews[tab.id] !== wv) return@runOnMainThread
+                                try {
+                                    tabMainFrameFailed[tab.id] = false
+                                    wv.loadUrl(targetUrl)
+                                } catch (_: Exception) {
+                                }
+                            }
                         }
                     }
-                } else if (prev.status != OfflineRecoveryStatus.ONLINE) {
-                    updateTab(tab.id) { current ->
-                        current.copy(
-                            continuityState = current.continuityState.copy(
-                                isOnline = true,
-                                status = OfflineRecoveryStatus.RESTORED,
-                                showingSnapshotShield = false,
-                                statusMessage = "Back online • Browser tab ready"
+                } else {
+                    WebViewOfflineCacheHelper.dispatchBrowserOnlineEvent(wv)
+                    if (prev.status != OfflineRecoveryStatus.ONLINE) {
+                        updateTab(tab.id) { current ->
+                            current.copy(
+                                continuityState = current.continuityState.copy(
+                                    isOnline = true,
+                                    status = OfflineRecoveryStatus.RESTORED,
+                                    showingSnapshotShield = false,
+                                    statusMessage = "Back online • Browser tab ready"
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
@@ -456,7 +543,6 @@ object PulseBrowserManager {
         tabWebViews.values.forEach { wv ->
             WebViewOfflineCacheHelper.dispatchKeepAliveHeartbeat(wv)
         }
-        flushCookiesAll()
     }
 
     fun saveAllStateBackups() {
@@ -464,12 +550,15 @@ object PulseBrowserManager {
         if (entries.isEmpty()) return
         WebViewOfflineCacheHelper.runOnMainThread {
             entries.forEach { (tabId, wv) ->
-                WebViewOfflineCacheHelper.captureStateBackup(wv)?.let { tabStateBackups[tabId] = it }
+                if (tabWebViews[tabId] === wv) {
+                    WebViewOfflineCacheHelper.captureStateBackup(wv)?.let { tabStateBackups[tabId] = it }
+                }
             }
         }
     }
 
     fun detachActivityContextsAll() {
+        pageEventCallback = null
         tabWebViews.values.forEach { wv ->
             WebViewOfflineCacheHelper.detachActivityContext(wv)
         }
@@ -477,6 +566,7 @@ object PulseBrowserManager {
 
     fun releaseAllTabsFromRam() {
         saveAllStateBackups()
+        pageEventCallback = null
         val entries = tabWebViews.entries.toList()
         tabWebViews.clear()
         pinnedSinceElapsedMs = 0L
@@ -504,29 +594,45 @@ object PulseBrowserManager {
         )
         target.post {
             try {
-                target.evaluateJavascript(js, null)
+                if (tabWebViews[tabId] === target) {
+                    target.evaluateJavascript(js, null)
+                }
             } catch (_: Exception) {
             }
         }
     }
 
     fun clearAllSensitiveBrowsingData(context: Context? = null) {
-        _tabs.value.forEach { tab ->
-            tab.continuityState.cachedSnapshot?.let { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
+        val fresh = PulseBrowserTabState(id = "tab_${tabCounter.incrementAndGet()}")
+        // Clear tab UI state FIRST so Compose stops drawing any cached snapshot bitmaps before GC.
+        _tabs.value = listOf(fresh)
+        _activeTabId.value = fresh.id
+        syncActiveTabCanGoBack()
+        pageEventCallback = null
+
+        val oldViews = tabWebViews.values.toList()
+        tabWebViews.clear()
+        tabDefaultUserAgents.clear()
+        tabLastGoodUrls.clear()
+        tabMainFrameFailed.clear()
+        tabStateBackups.clear()
+        tabPendingRestoreScroll.clear()
+        tabLastAccessedAt.clear()
+        pinnedSinceElapsedMs = 0L
+
+        WebViewOfflineCacheHelper.runOnMainThread {
+            oldViews.forEach { wv ->
+                try {
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                    wv.clearCache(true)
+                    wv.clearHistory()
+                    wv.clearFormData()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.destroy()
+                } catch (_: Exception) {
+                }
             }
-        }
-        val ids = tabWebViews.keys.toList()
-        ids.forEach { id ->
-            try {
-                tabWebViews[id]?.stopLoading()
-                tabWebViews[id]?.loadUrl("about:blank")
-                tabWebViews[id]?.clearCache(true)
-                tabWebViews[id]?.clearHistory()
-                tabWebViews[id]?.clearFormData()
-            } catch (_: Exception) {
-            }
-            destroyTabWebView(id)
         }
         try {
             val cookieManager = CookieManager.getInstance()
@@ -539,13 +645,6 @@ object PulseBrowserManager {
             }
         } catch (_: Exception) {
         }
-        val fresh = PulseBrowserTabState(id = "tab_${tabCounter.incrementAndGet()}")
-        tabStateBackups.clear()
-        tabPendingRestoreScroll.clear()
-        pinnedSinceElapsedMs = 0L
-        _tabs.value = listOf(fresh)
-        _activeTabId.value = fresh.id
-        syncActiveTabCanGoBack()
         WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
     }
 
@@ -557,6 +656,8 @@ object PulseBrowserManager {
         onPageEvent: (String) -> Unit
     ): WebView {
         domLagBoosterActive = domLagBooster
+        pageEventCallback = onPageEvent
+        tabLastAccessedAt[tabId] = SystemClock.elapsedRealtime()
         val tabState = _tabs.value.firstOrNull { it.id == tabId } ?: activeTab()
 
         val webView = tabWebViews[tabId]?.also {
@@ -611,7 +712,9 @@ object PulseBrowserManager {
             try {
                 val cookieManager = CookieManager.getInstance()
                 cookieManager.setAcceptCookie(true)
-                cookieManager.setAcceptThirdPartyCookies(this, true)
+                // Isolate general-purpose browsing from third-party cookies so arbitrary websites
+                // cannot read or leak first-party workspace sessions (Google/GitHub/Supabase/T3).
+                cookieManager.setAcceptThirdPartyCookies(this, false)
             } catch (_: Exception) {
             }
 
@@ -754,7 +857,7 @@ object PulseBrowserManager {
                     error: SslError?
                 ) {
                     handler?.cancel()
-                    onPageEvent("Blocked untrusted SSL certificate in Pulse Browser.")
+                    pageEventCallback?.invoke("Blocked untrusted SSL certificate in Pulse Browser.")
                 }
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -767,7 +870,6 @@ object PulseBrowserManager {
                         if (!desktop) {
                             RetainedWebViewManager.injectMobileLayoutFix(view)
                         }
-                        applyLagBooster(tabId, domLagBoosterActive)
                     }
                 }
 
@@ -800,6 +902,7 @@ object PulseBrowserManager {
                         tabPendingRestoreScroll.remove(tabId)?.let { (sx, sy) ->
                             WebViewOfflineCacheHelper.restoreScrollOffset(view, sx, sy)
                         }
+                        captureSnapshotIfHealthy(tabId, view)
                     } else {
                         updateTab(tabId) { it.copy(loadProgress = 100) }
                     }
@@ -832,15 +935,16 @@ object PulseBrowserManager {
                     }
                     updateTab(tabId) { it.copy(rendererGeneration = it.rendererGeneration + 1) }
                     WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
-                    onPageEvent("Browser tab renderer recovered at your last page.")
+                    pageEventCallback?.invoke("Browser tab renderer recovered at your last page.")
                     return true
                 }
             }
 
             if (tabWebViews.isEmpty()) {
-                pinnedSinceElapsedMs = android.os.SystemClock.elapsedRealtime()
+                pinnedSinceElapsedMs = SystemClock.elapsedRealtime()
             }
             tabWebViews[tabId] = this
+            hibernateOldestInactiveTabs(MAX_LIVE_WEBVIEWS)
             WorkspaceMemoryKeepAliveCoordinator.notifyWorkspaceTopologyChanged()
         }
 
