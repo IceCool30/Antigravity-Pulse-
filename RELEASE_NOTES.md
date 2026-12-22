@@ -1,3 +1,16 @@
+# Antigravity Pulse v1.2.9 Release Notes
+
+**Antigravity Pulse v1.2.9** is a focused Cloud Sync hotfix that resolves `PERMISSION_DENIED: Missing or insufficient permissions` when backing up new remote hosts or saving new prompts for the first time.
+
+It upgrades cleanly in place over v1.2.8 (and earlier v1.x releases) with no uninstall and no data loss.
+
+---
+
+## What's Fixed in v1.2.9
+- **Fixed Cloud Sync First-Time Backup (`PERMISSION_DENIED`)**: Both `syncServerProfileToCloud` and `saveCopilotPromptToCloud` now use an atomic Firestore transaction (`get` → `update` if existing, `set` if new). Previously, attempting `update()` on a document that didn't exist yet triggered Firestore's `allow update` security rule on `resource.data` and failed with `PERMISSION_DENIED` instead of `NOT_FOUND`.
+
+---
+
 # Antigravity Pulse v1.2.8 Release Notes
 
 **Antigravity Pulse v1.2.8** is a major security, reliability, and performance release across the updater, WebView workspaces, Biometric Lock, Cloud Sync, and Desktop Phone Bridge pairing.

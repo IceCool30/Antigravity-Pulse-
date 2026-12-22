@@ -4,6 +4,12 @@ All notable changes to **Antigravity Pulse** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.9] - 2026-12-22
+
+### Fixed
+- **Cloud Sync `PERMISSION_DENIED` on New Hosts & Prompts (`FirestoreModelsAndSync.kt`)**:
+  - Replaced `docRef.update()`-then-catch-`NOT_FOUND` with atomic `firestore.runTransaction { get → update / set }` in both `syncServerProfileToCloud` and `saveCopilotPromptToCloud`. Previously, calling `update()` on a non-existent document caused Firestore's `allow update` security rule to evaluate `resource.data` and return `PERMISSION_DENIED` instead of `NOT_FOUND`, blocking initial backups of new hosts and prompts.
+
 ## [1.2.8] - 2026-12-22
 
 ### Security

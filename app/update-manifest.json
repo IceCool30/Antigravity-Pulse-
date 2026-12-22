@@ -1,11 +1,11 @@
 {
-    "tagName":  "v1.2.8",
-    "versionName":  "1.2.8",
-    "publishedAt":  "2026-12-22T08:55:05Z",
-    "releaseNotes":  "Major security, stability, and performance update: cryptographically verified in-app updates, R8 release hardening, Keystore-encrypted Desktop QR pairing, fixed Cloud Sync re-sign-in, Biometric Lock hardening, WebView security \u0026 LRU memory eviction, and smoother Compose rendering.",
-    "apkUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.8/Antigravity-Pulse-v1.2.8.apk",
+    "tagName":  "v1.2.9",
+    "versionName":  "1.2.9",
+    "publishedAt":  "2026-12-22T18:36:30Z",
+    "releaseNotes":  "Cloud Sync hotfix: fixes PERMISSION_DENIED when backing up new remote hosts or saving new prompts by using atomic Firestore transactions (get -\u003e update/set).",
+    "apkUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.9/Antigravity-Pulse-v1.2.9.apk",
     "apkSizeBytes":  26819742,
-    "sha256":  "6b403750674bf38bc618f3ff9b73cbd7c5fcbf111c082008e5aa2e9a7766ca02",
-    "sha256SumsUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.8/SHA256SUMS.txt",
-    "releaseNotesUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/tag/v1.2.8"
+    "sha256":  "1102095bf3339310c1ac6f1426f5e6058333960205a792d44eff8ba72ecb6302",
+    "sha256SumsUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/download/v1.2.9/SHA256SUMS.txt",
+    "releaseNotesUrl":  "https://github.com/IceCool30/Antigravity-Pulse-/releases/tag/v1.2.9"
 }

@@ -683,10 +683,11 @@ class CloudSyncRepository(private val databaseId: String) {
                 "lastLatencyMs" to safeLatency,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            try {
-                docRef.update(updateMap).await()
-            } catch (notFoundCheck: FirebaseFirestoreException) {
-                if (notFoundCheck.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+            firestore.runTransaction { transaction ->
+                val snapshot = transaction.get(docRef)
+                if (snapshot.exists()) {
+                    transaction.update(docRef, updateMap)
+                } else {
                     val createMap = mapOf(
                         "userId" to uid,
                         "name" to safeName,
@@ -698,11 +699,9 @@ class CloudSyncRepository(private val databaseId: String) {
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                    docRef.set(createMap).await()
-                } else {
-                    throw notFoundCheck
+                    transaction.set(docRef, createMap)
                 }
-            }
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -757,10 +756,11 @@ class CloudSyncRepository(private val databaseId: String) {
                 "preferredModel" to safeModel,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            try {
-                docRef.update(updateMap).await()
-            } catch (notFoundCheck: FirebaseFirestoreException) {
-                if (notFoundCheck.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+            firestore.runTransaction { transaction ->
+                val snapshot = transaction.get(docRef)
+                if (snapshot.exists()) {
+                    transaction.update(docRef, updateMap)
+                } else {
                     val createMap = mapOf(
                         "userId" to uid,
                         "title" to safeTitle,
@@ -770,11 +770,9 @@ class CloudSyncRepository(private val databaseId: String) {
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                    docRef.set(createMap).await()
-                } else {
-                    throw notFoundCheck
+                    transaction.set(docRef, createMap)
                 }
-            }
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
